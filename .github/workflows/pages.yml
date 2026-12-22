@@ -50,9 +50,8 @@ jobs:
         uses: actions/configure-pages@v5
 
       - name: Build Rustudio Web (WASM)
-        env:
-          WASI_SDK_PATH: ${{ runner.home }}/.local/wasi-sdk
         run: |
+          export WASI_SDK_PATH="$HOME/.local/wasi-sdk"
           BASE_PATH="${{ steps.pages.outputs.base_path }}"
           PUBLIC_URL="${BASE_PATH%/}/"
           trunk build --release --public-url "$PUBLIC_URL"
