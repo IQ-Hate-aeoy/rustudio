@@ -56,7 +56,9 @@ impl Editor {
     pub fn account_window(&mut self, ctx: &egui::Context) {
         let uploading = self.cloud_upload_mode().is_some();
 
-        if (self.game.account.open || uploading) && auth_host_mode() != AuthHostMode::StaticUnavailable {
+        if (self.game.account.open || uploading || cfg!(target_arch = "wasm32"))
+            && auth_host_mode() != AuthHostMode::StaticUnavailable
+        {
             self.game.account.restore();
         }
         if self.game.account.take_changed() {
@@ -365,6 +367,8 @@ impl Editor {
                         ui.add_space(4.0);
                         let adv_label = if a.show_advanced_oauth {
                             "Hide advanced OAuth settings"
+                        } else if cfg!(target_arch = "wasm32") {
+                            "Advanced (scopes)…"
                         } else {
                             "Advanced (port & scopes)…"
                         };
@@ -375,18 +379,20 @@ impl Editor {
                             a.show_advanced_oauth = !a.show_advanced_oauth;
                         }
                         if a.show_advanced_oauth {
-                            ui.add_space(6.0);
-                            ui.label(
-                                RichText::new("Callback port")
-                                    .size(11.0)
-                                    .color(theme::text_dim()),
-                            );
-                            ui.add(
-                                egui::TextEdit::singleline(&mut a.oauth_redirect_port)
-                                    .hint_text("51917")
-                                    .margin(egui::vec2(6.0, 4.0))
-                                    .desired_width(ui.available_width()),
-                            );
+                            if !cfg!(target_arch = "wasm32") {
+                                ui.add_space(6.0);
+                                ui.label(
+                                    RichText::new("Callback port")
+                                        .size(11.0)
+                                        .color(theme::text_dim()),
+                                );
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut a.oauth_redirect_port)
+                                        .hint_text("51917")
+                                        .margin(egui::vec2(6.0, 4.0))
+                                        .desired_width(ui.available_width()),
+                                );
+                            }
                             ui.add_space(4.0);
                             ui.label(
                                 RichText::new("Scopes")
@@ -545,7 +551,7 @@ impl Editor {
                 };
                 let id = active.map(|i| format!("ID {i}")).unwrap_or_default();
                 let place = if cfg!(target_arch = "wasm32") {
-                    "browser storage"
+                    "OAuth 2.0 · browser storage"
                 } else {
                     match a.source {
                         Some(CookieSource::Keyring) | Some(CookieSource::File { imported: true }) => "OAuth 2.0 · login keyring",

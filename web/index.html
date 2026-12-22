@@ -3003,49 +3003,194 @@
       return false;
     };
     // Detect hosting capabilities for the Roblox Sign-in UI:
-    //   0 = static (no /__rbx proxy reachable -> sign-in unavailable)
-    //   1 = hosted (remote web host with /__rbx proxy -> cookie sign-in only)
-    //   2 = local  (localhost / LAN / Tailscale with /__rbx proxy -> cookie + Quick Sign-in)
+    //   0 = static (unavailable)
+    //   1 = hosted (remote web host with /__rbx proxy)
+    //   2 = full (OAuth 2.0 PKCE works directly via CORS on any origin, including GitHub Pages)
     (() => {
-      const h = (location.hostname || "").toLowerCase();
-      const isLocalHost =
-        h === "localhost" ||
-        h === "127.0.0.1" ||
-        h === "::1" ||
-        h === "[::1]" ||
-        h.endsWith(".local") ||
-        /^10\./.test(h) ||
-        /^192\.168\./.test(h) ||
-        /^172\.(1[6-9]|2\d|3[01])\./.test(h) ||
-        /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(h);
-      let state = isLocalHost ? 2 : 1;
-      window.__rswAuthMode = () => state;
-      // Avoid burning a Cloudflare Worker invocation on every page load on the
-      // official hosted origin where `/__rbx/` is always mounted.
-      if (h === "web.rustudio.org") {
-        return;
+      window.__rswAuthMode = () => 2;
+    })();
+
+    // Pure-browser OAuth 2.0 (PKCE, RFC 7636) bridge for Roblox Open Cloud.
+    // Works directly on static hosting (including GitHub Pages) via Roblox's CORS-enabled
+    // https://apis.roblox.com/oauth/v1/* endpoints — no cookies and no proxy server needed.
+    (() => {
+      const FLOW_KEY = "rustudio_oauth_flow_v1";
+      const CB_KEY = "rustudio_oauth_cb_v1";
+      const AUTHORIZE_URL = "https://apis.roblox.com/oauth/v1/authorize";
+      const TOKEN_URL = "https://apis.roblox.com/oauth/v1/token";
+      const REVOKE_URL = "https://apis.roblox.com/oauth/v1/token/revoke";
+      const USERINFO_URL = "https://apis.roblox.com/oauth/v1/userinfo";
+
+      function base64UrlEncode(bytes) {
+        let bin = "";
+        for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+        return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
       }
-      const healthCacheKey = "rustudio_rbx_health_v1:" + location.origin;
-      if (!isLocalHost) {
+
+      function randomBase64Url(len) {
+        const buf = new Uint8Array(len);
+        crypto.getRandomValues(buf);
+        return base64UrlEncode(buf);
+      }
+
+      async function sha256Base64Url(str) {
+        const data = new TextEncoder().encode(str);
+        const hash = await crypto.subtle.digest("SHA-256", data);
+        return base64UrlEncode(new Uint8Array(hash));
+      }
+
+      window.__rswOAuthRedirectUri = () => location.origin + location.pathname;
+
+      // Capture OAuth redirect callback (?code=...&state=... or ?error=...) immediately on load.
+      try {
+        const params = new URLSearchParams(location.search);
+        const code = params.get("code");
+        const state = params.get("state");
+        const error = params.get("error");
+        const errorDesc = params.get("error_description") || "";
+        if (code || error) {
+          const payload = { code: code || "", state: state || "", error: error || "", error_description: errorDesc, ts: Date.now() };
+          try { localStorage.setItem(CB_KEY, JSON.stringify(payload)); } catch {}
+          if (window.opener && window.opener !== window) {
+            try {
+              window.opener.postMessage({ type: "rustudio-oauth-callback", payload }, location.origin);
+            } catch {}
+            try { window.close(); } catch {}
+          }
+          // Strip query params so refreshing doesn't replay an expired code.
+          try {
+            history.replaceState(null, "", location.origin + location.pathname + location.hash);
+          } catch {}
+        }
+      } catch {}
+
+      let memCallback = null;
+      window.addEventListener("message", (ev) => {
+        if (ev.origin !== location.origin) return;
+        if (ev.data && ev.data.type === "rustudio-oauth-callback" && ev.data.payload) {
+          memCallback = ev.data.payload;
+          try { localStorage.setItem(CB_KEY, JSON.stringify(ev.data.payload)); } catch {}
+        }
+      });
+
+      window.__rswOAuthStart = async (clientId, scopes) => {
+        const redirectUri = window.__rswOAuthRedirectUri();
+        const verifier = randomBase64Url(64);
+        const challenge = await sha256Base64Url(verifier);
+        const state = randomBase64Url(32);
+        const flow = { clientId, redirectUri, verifier, state, ts: Date.now() };
+        memCallback = null;
         try {
-          const cached = sessionStorage.getItem(healthCacheKey);
-          if (cached === "1" || cached === "0") {
-            state = Number(cached);
-            return;
+          localStorage.removeItem(CB_KEY);
+          localStorage.setItem(FLOW_KEY, JSON.stringify(flow));
+        } catch {}
+        const q = new URLSearchParams({
+          client_id: clientId,
+          redirect_uri: redirectUri,
+          scope: scopes,
+          response_type: "code",
+          code_challenge: challenge,
+          code_challenge_method: "S256",
+          state,
+        });
+        const url = `${AUTHORIZE_URL}?${q.toString()}`;
+        const popup = window.open(url, "rustudio_roblox_oauth", "width=540,height=720,noopener=no");
+        if (!popup) {
+          // Popup blocked (common on mobile): fall back to same-tab redirect.
+          location.assign(url);
+        }
+        return url;
+      };
+
+      window.__rswOAuthTakeCallback = () => {
+        if (memCallback) {
+          const out = JSON.stringify(memCallback);
+          memCallback = null;
+          try { localStorage.removeItem(CB_KEY); } catch {}
+          return out;
+        }
+        try {
+          const raw = localStorage.getItem(CB_KEY);
+          if (raw) {
+            localStorage.removeItem(CB_KEY);
+            return raw;
           }
         } catch {}
-      }
-      fetch("./__rbx_health", { cache: "no-store" })
-        .then(async (r) => {
-          const txt = r.ok ? (await r.text()).trim() : "";
-          state = txt === "ok" ? (isLocalHost ? 2 : 1) : 0;
-          if (!isLocalHost) {
-            try { sessionStorage.setItem(healthCacheKey, String(state)); } catch {}
-          }
-        })
-        .catch(() => {
-          state = 0;
+        return "";
+      };
+
+      window.__rswOAuthExchange = async (code, state) => {
+        let flow = null;
+        try {
+          const raw = localStorage.getItem(FLOW_KEY);
+          if (raw) flow = JSON.parse(raw);
+          localStorage.removeItem(FLOW_KEY);
+        } catch {}
+        if (!flow || !flow.verifier || !flow.clientId) {
+          throw new Error("OAuth sign-in state expired or missing; please try signing in again.");
+        }
+        if (flow.state !== state) {
+          throw new Error("OAuth callback rejected: state mismatch (CSRF protection).");
+        }
+        const body = new URLSearchParams({
+          client_id: flow.clientId,
+          grant_type: "authorization_code",
+          code,
+          redirect_uri: flow.redirectUri,
+          code_verifier: flow.verifier,
         });
+        const resp = await fetch(TOKEN_URL, {
+          method: "POST",
+          headers: { "Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json" },
+          body: body.toString(),
+        });
+        const text = await resp.text();
+        if (!resp.ok) {
+          throw new Error(`Roblox OAuth token exchange failed (HTTP ${resp.status}): ${text}`);
+        }
+        return text;
+      };
+
+      window.__rswOAuthRefresh = async (clientId, refreshToken) => {
+        const body = new URLSearchParams({
+          client_id: clientId,
+          grant_type: "refresh_token",
+          refresh_token: refreshToken,
+        });
+        const resp = await fetch(TOKEN_URL, {
+          method: "POST",
+          headers: { "Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json" },
+          body: body.toString(),
+        });
+        const text = await resp.text();
+        if (!resp.ok) {
+          throw new Error(`Roblox OAuth token refresh failed (HTTP ${resp.status}): ${text}`);
+        }
+        return text;
+      };
+
+      window.__rswOAuthUserinfo = async (accessToken) => {
+        const resp = await fetch(USERINFO_URL, {
+          method: "GET",
+          headers: { "Authorization": `Bearer ${accessToken}`, "Accept": "application/json" },
+        });
+        const text = await resp.text();
+        if (!resp.ok) {
+          throw new Error(`Roblox userinfo failed (HTTP ${resp.status}): ${text}`);
+        }
+        return text;
+      };
+
+      window.__rswOAuthRevoke = async (clientId, token) => {
+        if (!clientId || !token) return "";
+        const body = new URLSearchParams({ client_id: clientId, token });
+        await fetch(REVOKE_URL, {
+          method: "POST",
+          headers: { "Content-Type": "application/x-www-form-urlencoded" },
+          body: body.toString(),
+        }).catch(() => {});
+        return "ok";
+      };
     })();
     window.__rswSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
     (() => {

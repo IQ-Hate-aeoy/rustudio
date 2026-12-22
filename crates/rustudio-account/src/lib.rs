@@ -52,7 +52,7 @@ pub mod web_social;
 #[cfg(target_arch = "wasm32")]
 pub mod web;
 #[cfg(target_arch = "wasm32")]
-pub use web::{api, cloud, data, plugins, quick_login, session, store};
+pub use web::{api, cloud, data, oauth, plugins, quick_login, session, store};
 
 pub use api::{
     Client, SignedOut, VersionType,

@@ -183,16 +183,25 @@ impl Account {
         self.config().oauth.is_configured()
     }
 
-    /// Returns the redirect URI (`http://localhost:<port>/callback`) for the current settings.
+    /// Returns the redirect URI for the current platform:
+    /// - Desktop: `http://localhost:<port>/callback`
+    /// - Web (WASM): current page URL (e.g. `https://iq-hate-aeoy.github.io/rustudio/`)
     pub fn oauth_redirect_uri(&mut self) -> String {
-        let port = self
-            .oauth_redirect_port
-            .trim()
-            .parse::<u16>()
-            .ok()
-            .filter(|&p| p != 0)
-            .unwrap_or_else(|| self.config().oauth.effective_redirect_port());
-        format!("http://localhost:{port}{}", rustudio_account::CALLBACK_PATH)
+        #[cfg(target_arch = "wasm32")]
+        {
+            rustudio_account::oauth::redirect_uri()
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let port = self
+                .oauth_redirect_port
+                .trim()
+                .parse::<u16>()
+                .ok()
+                .filter(|&p| p != 0)
+                .unwrap_or_else(|| self.config().oauth.effective_redirect_port());
+            format!("http://localhost:{port}{}", rustudio_account::CALLBACK_PATH)
+        }
     }
 
     pub fn busy(&self) -> bool {
@@ -760,9 +769,72 @@ impl Account {
         });
         #[cfg(target_arch = "wasm32")]
         {
-            let _ = (authorize_url, stop);
-            *note.lock().unwrap() =
-                "OAuth 2.0 loopback sign-in is available in the native desktop app.".into();
+            let cfg = self.config().clone();
+            let client = self.client.clone();
+            let tx = self.tx.clone();
+            if let Some(v) = self.oauth_flow.as_mut() {
+                // `__rswOAuthStart` opens the popup synchronously on the click gesture.
+                v.opened = true;
+            }
+            rustudio_core::assets::session_checking(true);
+            self.spawn_async("Signing in with Roblox (OAuth 2.0)", async move {
+                let fail = |m: String| SignedOut::Rejected(m);
+                let step: Result<Client, SignedOut> = async {
+                    let client_id = cfg.oauth.effective_client_id().ok_or_else(|| {
+                        fail(
+                            "OAuth 2.0 Client ID is not configured. Enter your Roblox OAuth 2.0 Client ID first."
+                                .into(),
+                        )
+                    })?;
+                    let scopes = cfg.oauth.effective_scopes();
+                    *note.lock().unwrap_or_else(|e| e.into_inner()) =
+                        "Opening Roblox OAuth 2.0 authorization…".into();
+                    let url = rustudio_account::oauth::start_browser_flow(&client_id, &scopes)
+                        .await
+                        .map_err(|e| fail(e.to_string()))?;
+                    *authorize_url.lock().unwrap_or_else(|e| e.into_inner()) = Some(url);
+                    *note.lock().unwrap_or_else(|e| e.into_inner()) =
+                        "Waiting for you to authorize Rustudio in the Roblox tab…".into();
+                    // Poll for popup postMessage / localStorage callback (up to 5 min).
+                    for _ in 0..1000 {
+                        if stop.load(Ordering::Relaxed) {
+                            return Err(fail("sign-in cancelled".into()));
+                        }
+                        if let Some(cb) = rustudio_account::oauth::take_pending_callback() {
+                            if !cb.error.is_empty() {
+                                let detail = if cb.error_description.is_empty() {
+                                    cb.error
+                                } else {
+                                    format!("{}: {}", cb.error, cb.error_description)
+                                };
+                                return Err(fail(format!("Roblox OAuth sign-in failed ({detail})")));
+                            }
+                            if !cb.code.is_empty() {
+                                *note.lock().unwrap_or_else(|e| e.into_inner()) =
+                                    "Authorized! Exchanging code for OAuth tokens…".into();
+                                let tokens =
+                                    rustudio_account::oauth::exchange_code(&cb.code, &cb.state)
+                                        .await
+                                        .map_err(|e| fail(e.to_string()))?;
+                                return Client::sign_in_oauth_async(cfg.clone(), tokens).await;
+                            }
+                        }
+                        rustudio_account::web::web_http::sleep_ms(300).await;
+                    }
+                    Err(fail(
+                        "Timed out waiting for Roblox OAuth sign-in in your browser".into(),
+                    ))
+                }
+                .await;
+                let r = match step {
+                    Ok(c) => Ok(c),
+                    Err(e) => {
+                        let _ = tx.send(Msg::Failed(e.describe()));
+                        Client::restore_async(cfg).await
+                    }
+                };
+                finish_connect(&client, &tx, r);
+            });
         }
     }
 

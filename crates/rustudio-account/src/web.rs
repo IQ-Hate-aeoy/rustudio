@@ -1603,13 +1603,302 @@ pub mod quick_login {
 }
 
 // ---------------------------------------------------------------------------
+// Browser OAuth 2.0 (PKCE) via window.__rswOAuth*
+// ---------------------------------------------------------------------------
+
+pub mod oauth {
+    use super::session::Profile;
+    use super::*;
+    use wasm_bindgen::JsCast as _;
+    use wasm_bindgen::JsValue;
+
+    const ACTIVE_TOKENS_KEY: &str = "oauth_tokens_v1";
+    const REFRESH_MARGIN_SECS: u64 = 60;
+
+    #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+    pub struct OAuthTokens {
+        pub access_token: String,
+        #[serde(default)]
+        pub refresh_token: Option<String>,
+        #[serde(default = "default_token_type")]
+        pub token_type: String,
+        pub expires_at: u64,
+        #[serde(default)]
+        pub scope: String,
+        #[serde(default)]
+        pub id_token: Option<String>,
+    }
+
+    fn default_token_type() -> String {
+        "Bearer".to_string()
+    }
+
+    impl std::fmt::Debug for OAuthTokens {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("OAuthTokens")
+                .field("access_token", &"<redacted>")
+                .field("refresh_token", &self.refresh_token.as_ref().map(|_| "<redacted>"))
+                .field("expires_at", &self.expires_at)
+                .finish()
+        }
+    }
+
+    fn now_secs() -> u64 {
+        (js_sys::Date::now() / 1000.0) as u64
+    }
+
+    impl OAuthTokens {
+        pub fn is_expired_or_expiring(&self, margin_secs: u64) -> bool {
+            now_secs().saturating_add(margin_secs) >= self.expires_at
+        }
+    }
+
+    #[derive(Deserialize)]
+    struct TokenResp {
+        access_token: String,
+        #[serde(default)]
+        refresh_token: Option<String>,
+        #[serde(default)]
+        token_type: Option<String>,
+        #[serde(default)]
+        expires_in: Option<u64>,
+        #[serde(default)]
+        scope: Option<String>,
+        #[serde(default)]
+        id_token: Option<String>,
+    }
+
+    #[derive(Deserialize)]
+    pub struct CallbackPayload {
+        #[serde(default)]
+        pub code: String,
+        #[serde(default)]
+        pub state: String,
+        #[serde(default)]
+        pub error: String,
+        #[serde(default)]
+        pub error_description: String,
+    }
+
+    fn js_err(e: JsValue) -> Error {
+        if let Some(s) = e.as_string() {
+            return Error(s);
+        }
+        if let Ok(msg) = js_sys::Reflect::get(&e, &JsValue::from_str("message")) {
+            if let Some(s) = msg.as_string() {
+                return Error(s);
+            }
+        }
+        Error(format!("{e:?}"))
+    }
+
+    async fn call_js_promise(name: &str, args: &[JsValue]) -> Result<String> {
+        let win = web_sys::window().ok_or_else(|| Error("no browser window".into()))?;
+        let val = js_sys::Reflect::get(&win, &JsValue::from_str(name))
+            .map_err(|_| Error(format!("{name} bridge missing")))?;
+        let func = val
+            .dyn_into::<js_sys::Function>()
+            .map_err(|_| Error(format!("{name} is not a function")))?;
+        let arr = js_sys::Array::new();
+        for a in args {
+            arr.push(a);
+        }
+        let promise_val = func.apply(&JsValue::NULL, &arr).map_err(js_err)?;
+        let promise = promise_val
+            .dyn_into::<js_sys::Promise>()
+            .map_err(|_| Error(format!("{name} did not return a Promise")))?;
+        let res = wasm_bindgen_futures::JsFuture::from(promise)
+            .await
+            .map_err(js_err)?;
+        Ok(res.as_string().unwrap_or_default())
+    }
+
+    pub fn redirect_uri() -> String {
+        web_sys::window()
+            .and_then(|w| js_sys::Reflect::get(&w, &JsValue::from_str("__rswOAuthRedirectUri")).ok())
+            .and_then(|v| v.dyn_into::<js_sys::Function>().ok())
+            .and_then(|f| f.call0(&JsValue::NULL).ok())
+            .and_then(|v| v.as_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "https://localhost/".to_string())
+    }
+
+    pub fn take_pending_callback() -> Option<CallbackPayload> {
+        let raw = web_sys::window()
+            .and_then(|w| js_sys::Reflect::get(&w, &JsValue::from_str("__rswOAuthTakeCallback")).ok())
+            .and_then(|v| v.dyn_into::<js_sys::Function>().ok())
+            .and_then(|f| f.call0(&JsValue::NULL).ok())
+            .and_then(|v| v.as_string())?;
+        if raw.trim().is_empty() {
+            return None;
+        }
+        serde_json::from_str::<CallbackPayload>(&raw).ok()
+    }
+
+    pub async fn start_browser_flow(client_id: &str, scopes: &str) -> Result<String> {
+        call_js_promise(
+            "__rswOAuthStart",
+            &[JsValue::from_str(client_id), JsValue::from_str(scopes)],
+        )
+        .await
+    }
+
+    fn parse_token_resp(text: &str, fallback_refresh: Option<&str>) -> Result<OAuthTokens> {
+        let parsed: TokenResp = serde_json::from_str(text)?;
+        if parsed.access_token.trim().is_empty() {
+            return Err(Error("Roblox OAuth returned an empty access token".into()));
+        }
+        let expires_in = parsed.expires_in.unwrap_or(900);
+        Ok(OAuthTokens {
+            access_token: parsed.access_token,
+            refresh_token: parsed
+                .refresh_token
+                .filter(|s| !s.is_empty())
+                .or_else(|| fallback_refresh.map(str::to_string)),
+            token_type: parsed
+                .token_type
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(default_token_type),
+            expires_at: now_secs().saturating_add(expires_in),
+            scope: parsed.scope.unwrap_or_default(),
+            id_token: parsed.id_token.filter(|s| !s.is_empty()),
+        })
+    }
+
+    pub async fn exchange_code(code: &str, state: &str) -> Result<OAuthTokens> {
+        let text = call_js_promise(
+            "__rswOAuthExchange",
+            &[JsValue::from_str(code), JsValue::from_str(state)],
+        )
+        .await?;
+        parse_token_resp(&text, None)
+    }
+
+    pub async fn refresh_tokens(client_id: &str, refresh_token: &str) -> Result<OAuthTokens> {
+        let text = call_js_promise(
+            "__rswOAuthRefresh",
+            &[JsValue::from_str(client_id), JsValue::from_str(refresh_token)],
+        )
+        .await?;
+        parse_token_resp(&text, Some(refresh_token))
+    }
+
+    pub async fn fetch_userinfo(access_token: &str) -> Result<Profile> {
+        let text = call_js_promise("__rswOAuthUserinfo", &[JsValue::from_str(access_token)]).await?;
+        let v: serde_json::Value = serde_json::from_str(&text)?;
+        let id = v
+            .get("sub")
+            .and_then(|s| s.as_str().and_then(|x| x.parse::<u64>().ok()).or_else(|| s.as_u64()))
+            .ok_or_else(|| Error("Roblox userinfo reply had no user id".into()))?;
+        let name = v
+            .get("preferred_username")
+            .or_else(|| v.get("name"))
+            .and_then(|s| s.as_str())
+            .unwrap_or("")
+            .to_string();
+        let display_name = v
+            .get("nickname")
+            .or_else(|| v.get("name"))
+            .and_then(|s| s.as_str())
+            .unwrap_or(&name)
+            .to_string();
+        Ok(Profile {
+            id,
+            name,
+            display_name,
+        })
+    }
+
+    pub fn revoke_best_effort(client_id: &str, token: &str) {
+        if client_id.trim().is_empty() || token.trim().is_empty() {
+            return;
+        }
+        let cid = client_id.to_string();
+        let tok = token.to_string();
+        wasm_bindgen_futures::spawn_local(async move {
+            let _ = call_js_promise(
+                "__rswOAuthRevoke",
+                &[JsValue::from_str(&cid), JsValue::from_str(&tok)],
+            )
+            .await;
+        });
+    }
+
+    pub async fn validate_or_refresh(
+        mut tokens: OAuthTokens,
+        client_id: &str,
+    ) -> Result<(OAuthTokens, Profile)> {
+        let mut refreshed = false;
+        if tokens.is_expired_or_expiring(REFRESH_MARGIN_SECS) {
+            if let Some(rt) = tokens.refresh_token.clone() {
+                if !client_id.trim().is_empty() {
+                    tokens = refresh_tokens(client_id, &rt).await?;
+                    refreshed = true;
+                }
+            }
+        }
+        let profile = match fetch_userinfo(&tokens.access_token).await {
+            Ok(p) => p,
+            Err(first_err) => {
+                if !refreshed && !client_id.trim().is_empty() {
+                    if let Some(rt) = tokens.refresh_token.clone() {
+                        tokens = refresh_tokens(client_id, &rt).await?;
+                        fetch_userinfo(&tokens.access_token).await?
+                    } else {
+                        return Err(first_err);
+                    }
+                } else {
+                    return Err(first_err);
+                }
+            }
+        };
+        Ok((tokens, profile))
+    }
+
+    pub fn load_active_tokens() -> Option<OAuthTokens> {
+        let raw = store::load_str(ACTIVE_TOKENS_KEY)?;
+        serde_json::from_str(&raw).ok()
+    }
+
+    pub fn save_active_tokens(tokens: &OAuthTokens) {
+        if let Ok(raw) = serde_json::to_string(tokens) {
+            store::save_str(ACTIVE_TOKENS_KEY, &raw);
+        }
+    }
+
+    pub fn clear_active_tokens() {
+        store::delete_str(ACTIVE_TOKENS_KEY);
+    }
+
+    pub fn load_account_tokens(id: u64) -> Option<OAuthTokens> {
+        let raw = store::load_str(&format!("oauth_u_{id}"))?;
+        serde_json::from_str(&raw).ok()
+    }
+
+    pub fn save_account_tokens(id: u64, tokens: &OAuthTokens) {
+        if let Ok(raw) = serde_json::to_string(tokens) {
+            store::save_str(&format!("oauth_u_{id}"), &raw);
+        }
+    }
+
+    pub fn delete_account_tokens(id: u64) {
+        store::delete_str(&format!("oauth_u_{id}"));
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Authenticated API Client & Headshots
 // ---------------------------------------------------------------------------
 
 pub mod api {
+    use super::oauth::{
+        clear_active_tokens, delete_account_tokens, exchange_code, load_account_tokens,
+        load_active_tokens, revoke_best_effort, save_account_tokens, save_active_tokens,
+        take_pending_callback, validate_or_refresh, OAuthTokens,
+    };
     use super::session::{
-        clean_cookie, clear_active_cookie, delete_account_cookie, load_account_cookie, load_active_cookie,
-        save_account_cookie, save_active_cookie, CookieSource, Profile, ProfileCache, Session,
+        clean_cookie, clear_active_cookie, delete_account_cookie, save_account_cookie,
+        save_active_cookie, CookieSource, Profile, ProfileCache, Session,
     };
     use super::*;
 
@@ -1678,14 +1967,15 @@ pub mod api {
         }
 
         pub async fn avatar_json_async(&self) -> Result<Value> {
-            let (status, text) = self
-                .session
-                .get_text_async("https://avatar.roblox.com/v1/avatar")
-                .await?;
-            if status != 200 {
-                return Err(Error(format!("avatar.roblox.com/v1/avatar HTTP {status}")));
+            let url = format!(
+                "https://avatar.roblox.com/v1/users/{}/avatar",
+                self.session.profile.id
+            );
+            let r = web_http::rbx_fetch("GET", &url, None, None, None, None).await?;
+            if r.status != 200 {
+                return Err(Error(format!("avatar.roblox.com/v1/users/{}/avatar HTTP {}", self.session.profile.id, r.status)));
             }
-            Ok(serde_json::from_str(&text)?)
+            Ok(serde_json::from_slice(&r.bytes)?)
         }
 
         pub fn cached_profile() -> Option<ProfileCache> {
@@ -1693,25 +1983,71 @@ pub mod api {
         }
 
         pub fn remember_account(&self) -> Result<()> {
-            save_account_cookie(self.session.profile.id, &self.session.cookie_value());
+            if let Some(tokens) = load_active_tokens() {
+                save_account_tokens(self.session.profile.id, &tokens);
+            }
             Ok(())
         }
 
-        pub async fn restore_async(mut cfg: AccountConfig) -> std::result::Result<Client, SignedOut> {
-            if cfg.signed_out {
-                return Err(SignedOut::NoCookie);
-            }
-            let Some(cookie) = load_active_cookie() else {
-                return Err(SignedOut::NoCookie);
-            };
-            let profile = fetch_authenticated_profile(&cookie).await?;
+        pub async fn sign_in_oauth_async(
+            mut cfg: AccountConfig,
+            tokens: OAuthTokens,
+        ) -> std::result::Result<Client, SignedOut> {
+            let client_id = cfg.oauth.effective_client_id().unwrap_or_default();
+            let (tokens, profile) = validate_or_refresh(tokens, &client_id)
+                .await
+                .map_err(|e| SignedOut::Rejected(e.0))?;
+            save_active_tokens(&tokens);
+            save_account_tokens(profile.id, &tokens);
             ProfileCache::save_profile(&profile);
-            save_account_cookie(profile.id, &cookie);
+            cfg.signed_out = false;
             cfg.remember(&profile);
             let _ = cfg.save();
             Ok(Client {
                 config: cfg,
-                session: Session::new(cookie, profile),
+                session: Session::new(String::new(), profile),
+                source: CookieSource::Keyring,
+            })
+        }
+
+        pub async fn restore_async(mut cfg: AccountConfig) -> std::result::Result<Client, SignedOut> {
+            // Complete a pending same-tab OAuth 2.0 redirect callback if present.
+            if let Some(cb) = take_pending_callback() {
+                if !cb.error.is_empty() {
+                    let detail = if cb.error_description.is_empty() {
+                        cb.error
+                    } else {
+                        format!("{}: {}", cb.error, cb.error_description)
+                    };
+                    return Err(SignedOut::Rejected(format!(
+                        "Roblox OAuth sign-in failed ({detail})"
+                    )));
+                }
+                if !cb.code.is_empty() {
+                    let tokens = exchange_code(&cb.code, &cb.state)
+                        .await
+                        .map_err(|e| SignedOut::Rejected(e.0))?;
+                    return Self::sign_in_oauth_async(cfg, tokens).await;
+                }
+            }
+            if cfg.signed_out {
+                return Err(SignedOut::NoCookie);
+            }
+            let Some(tokens) = load_active_tokens() else {
+                return Err(SignedOut::NoCookie);
+            };
+            let client_id = cfg.oauth.effective_client_id().unwrap_or_default();
+            let (tokens, profile) = validate_or_refresh(tokens, &client_id)
+                .await
+                .map_err(|e| SignedOut::Rejected(e.0))?;
+            save_active_tokens(&tokens);
+            save_account_tokens(profile.id, &tokens);
+            ProfileCache::save_profile(&profile);
+            cfg.remember(&profile);
+            let _ = cfg.save();
+            Ok(Client {
+                config: cfg,
+                session: Session::new(String::new(), profile),
                 source: CookieSource::Keyring,
             })
         }
@@ -1736,29 +2072,44 @@ pub mod api {
         }
 
         pub async fn switch_account_async(mut cfg: AccountConfig, id: u64) -> std::result::Result<Client, SignedOut> {
-            let Some(cookie) = load_account_cookie(id) else {
+            let Some(tokens) = load_account_tokens(id) else {
                 return Err(SignedOut::Rejected(
-                    "Saved session for this account is missing; sign in again.".into(),
+                    "Saved OAuth session for this account is missing; sign in again.".into(),
                 ));
             };
-            let profile = fetch_authenticated_profile(&cookie).await?;
-            save_active_cookie(&cookie);
+            let client_id = cfg.oauth.effective_client_id().unwrap_or_default();
+            let (tokens, profile) = validate_or_refresh(tokens, &client_id)
+                .await
+                .map_err(|e| SignedOut::Rejected(e.0))?;
+            save_active_tokens(&tokens);
+            save_account_tokens(profile.id, &tokens);
             ProfileCache::save_profile(&profile);
             cfg.signed_out = false;
             cfg.remember(&profile);
             let _ = cfg.save();
             Ok(Client {
                 config: cfg,
-                session: Session::new(cookie, profile),
+                session: Session::new(String::new(), profile),
                 source: CookieSource::Keyring,
             })
         }
 
         pub fn forget_account(id: u64) {
+            delete_account_tokens(id);
             delete_account_cookie(id);
         }
 
         pub fn sign_out(mut cfg: AccountConfig) -> Result<()> {
+            if let Some(tokens) = load_active_tokens() {
+                if let Some(client_id) = cfg.oauth.effective_client_id() {
+                    let tok = tokens
+                        .refresh_token
+                        .as_deref()
+                        .unwrap_or(&tokens.access_token);
+                    revoke_best_effort(&client_id, tok);
+                }
+            }
+            clear_active_tokens();
             clear_active_cookie();
             ProfileCache::clear();
             cfg.signed_out = true;
