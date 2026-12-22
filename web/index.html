@@ -3075,6 +3075,10 @@
 
       window.__rswOAuthStart = async (clientId, scopes) => {
         const redirectUri = window.__rswOAuthRedirectUri();
+        const cleanScopes = (scopes || "openid profile asset:read asset:write")
+          .split(/\s+/)
+          .filter((s) => s && s !== "universe-places:write")
+          .join(" ") || "openid profile";
         const verifier = randomBase64Url(64);
         const challenge = await sha256Base64Url(verifier);
         const state = randomBase64Url(32);
@@ -3087,7 +3091,7 @@
         const q = new URLSearchParams({
           client_id: clientId,
           redirect_uri: redirectUri,
-          scope: scopes,
+          scope: cleanScopes,
           response_type: "code",
           code_challenge: challenge,
           code_challenge_method: "S256",

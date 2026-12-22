@@ -17,7 +17,7 @@ and **Open Cloud** APIs.
      (Override port with `redirect_port` in `account.toml` or
      `RUSTUDIO_OAUTH_REDIRECT_PORT`.)
    - Default scopes:
-     `openid profile asset:read asset:write universe-places:write`
+     `openid profile asset:read asset:write`
      (Override with `scopes` in `account.toml` or `RUSTUDIO_OAUTH_SCOPES`.)
 2. **Browser authorization + loopback listener:**
    - Rustudio generates a cryptographically random PKCE `code_verifier` (64

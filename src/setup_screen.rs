@@ -708,6 +708,17 @@ impl Editor {
                             }
                         });
                         ui.add_space(4.0);
+                        ui.label(
+                            RichText::new("Scopes")
+                                .size(11.0)
+                                .color(theme::text_dim()),
+                        );
+                        ui.add(
+                            egui::TextEdit::singleline(&mut a.oauth_scopes)
+                                .hint_text(rustudio_account::DEFAULT_SCOPES)
+                                .desired_width(ui.available_width()),
+                        );
+                        ui.add_space(4.0);
                         ui.horizontal(|ui| {
                             ui.label(
                                 RichText::new(format!("Redirect URI: {redirect_uri}"))

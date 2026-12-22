@@ -15,7 +15,7 @@ pub const DEFAULT_REDIRECT_PORT: u16 = 51917;
 pub const CALLBACK_PATH: &str = "/callback";
 
 /// Default Roblox OAuth 2.0 scopes requested by rustudio.
-pub const DEFAULT_SCOPES: &str = "openid profile asset:read asset:write universe-places:write";
+pub const DEFAULT_SCOPES: &str = "openid profile asset:read asset:write";
 
 /// OAuth 2.0 (PKCE) public client settings stored in `account.toml`.
 /// Public desktop clients use PKCE and do not require a client secret.
