@@ -1,13 +1,10 @@
 //! Roblox account layer for rustudio (docs/AUTH.md).
 //!
-//! One sign-in: the `.ROBLOSECURITY` session cookie, from the login keyring
-//! (or imported from `~/.config/rustudio/roblox-cookie`). Signed in means
-//! `users.roblox.com/v1/users/authenticated` accepted it. Over the session:
-//! the profile, the avatar description, the account's experiences, asset
-//! and place downloads, and state-changing calls with the X-CSRF-TOKEN
-//! dance. Public assets also download anonymously ([`public_asset`]).
-//!
-//! Place saves and publishes also use the signed-in session.
+//! Cookie-free sign-in via Roblox OAuth 2.0 (PKCE) and Open Cloud APIs:
+//! tokens are stored in the system login keyring (`roblox-oauth-tokens`),
+//! validated against `apis.roblox.com/oauth/v1/userinfo`, refreshed
+//! automatically, and revoked on sign-out. Public assets download anonymously
+//! ([`public_asset`]) and place publishing uses Roblox Open Cloud.
 
 pub mod config;
 mod delivery;
@@ -40,6 +37,8 @@ pub mod http;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod mock;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod oauth;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod plugins;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod quick_login;
@@ -70,10 +69,15 @@ pub use cloud::{
 #[cfg(not(target_arch = "wasm32"))]
 pub use cloud::{open_mode, OpenMode};
 
-pub use config::{AccountConfig, Bookmark, SavedAccount};
+pub use config::{
+    AccountConfig, Bookmark, OAuthConfig, SavedAccount, CALLBACK_PATH, DEFAULT_REDIRECT_PORT,
+    DEFAULT_SCOPES,
+};
+#[cfg(not(target_arch = "wasm32"))]
+pub use oauth::{OAuthEndpoints, OAuthFlow, OAuthTokens};
 pub use session::{CookieSource, Profile, ProfileCache, Session};
 #[cfg(not(target_arch = "wasm32"))]
-pub use session::{is_roblox_https_url, AuthenticatedHttpResponse, Cookie};
+pub use session::{is_roblox_https_url, AuthMethod, AuthenticatedHttpResponse, Cookie};
 pub use store::PublishKeyStore;
 
 /// Errors produced by the account layer. Kept as plain strings so they can be

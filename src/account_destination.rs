@@ -656,10 +656,9 @@ impl Editor {
             });
         if !blocked && (modal.should_close() || matches!(modal.inner, Some(Action::Close))) {
             if picker.show_sign_in {
-                if let Some(quick) = &self.game.account.quick {
-                    quick.cancel();
+                if let Some(flow) = &self.game.account.oauth_flow {
+                    flow.cancel();
                 }
-                self.game.account.cookie_input.clear();
             }
             self.close_cloud_upload();
             return;

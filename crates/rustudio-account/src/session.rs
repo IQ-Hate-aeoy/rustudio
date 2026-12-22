@@ -555,11 +555,16 @@ pub fn cache_path() -> PathBuf {
 }
 
 impl ProfileCache {
-    /// The cache entry for this cookie, if it is the one cached.
-    pub fn load(c: &Cookie) -> Option<ProfileCache> {
+    /// The cache entry for a one-way session key (OAuth token hash or cookie hash).
+    pub fn load_by_key(key: &str) -> Option<ProfileCache> {
         let text = std::fs::read_to_string(cache_path()).ok()?;
         let p: ProfileCache = serde_json::from_str(&text).ok()?;
-        (p.key == c.cache_key()).then_some(p)
+        (p.key == key).then_some(p)
+    }
+
+    /// The cache entry for this cookie, if it is the one cached.
+    pub fn load(c: &Cookie) -> Option<ProfileCache> {
+        Self::load_by_key(&c.cache_key())
     }
 
     /// True when the cached avatar JSON exists and was fetched within `max_age_secs`.
@@ -621,19 +626,33 @@ fn session_agent_with_timeout(timeout: Option<std::time::Duration>) -> ureq::Age
     crate::http::agent_with_config(config)
 }
 
-/// A validated session.
+/// How a [`Session`] authenticates with Roblox.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthMethod {
+    /// Official OAuth 2.0 (PKCE) Bearer token session (no `.ROBLOSECURITY` cookie).
+    OAuth,
+    /// Legacy `.ROBLOSECURITY` cookie session (used by local mock tests).
+    Cookie,
+}
+
+#[derive(Clone)]
+enum SessionAuth {
+    OAuth {
+        tokens: Arc<Mutex<crate::oauth::OAuthTokens>>,
+        client_id: String,
+        endpoints: crate::oauth::OAuthEndpoints,
+    },
+    Cookie(Arc<Mutex<Cookie>>),
+}
+
+/// A validated session (OAuth 2.0 Bearer token or mock cookie session).
 pub struct Session {
-    /// The cookie as it stands now. Roblox rotates `.ROBLOSECURITY` through
-    /// `Set-Cookie` replies (see [`Session::apply_rotation`]); the value is
-    /// shared with every [`Session::downloader`] copy, so one rotation
-    /// reaches a fan-out of downloads.
-    cookie: Arc<Mutex<Cookie>>,
+    auth: SessionAuth,
     agent: ureq::Agent,
     /// X-CSRF-TOKEN from the last 403, reused until the session rotates it.
     csrf: Arc<Mutex<Option<String>>>,
-    /// Store a rotation where `load_cookie` finds it. Off for
-    /// [`Session::unchecked`]: a mock server's `Set-Cookie` must never
-    /// replace the person's stored session.
+    /// Store token refreshes / rotations in the login keyring. Off for
+    /// [`Session::unchecked`].
     persist: bool,
     pub profile: Profile,
 }
@@ -827,7 +846,7 @@ impl Session {
             _ => cookie,
         };
         Ok(Session {
-            cookie: Arc::new(Mutex::new(cookie)),
+            auth: SessionAuth::Cookie(Arc::new(Mutex::new(cookie))),
             agent,
             csrf: Arc::new(Mutex::new(None)),
             persist: true,
@@ -835,11 +854,157 @@ impl Session {
         })
     }
 
+    /// Validates an OAuth 2.0 token bundle against Roblox's `/oauth/v1/userinfo`
+    /// endpoint, refreshing automatically if expired or near expiry.
+    pub fn validate_oauth(
+        tokens: crate::oauth::OAuthTokens,
+        oauth_cfg: &crate::config::OAuthConfig,
+    ) -> Result<Session> {
+        Self::validate_oauth_with_endpoints(
+            tokens,
+            oauth_cfg,
+            crate::oauth::OAuthEndpoints::default(),
+            true,
+        )
+    }
+
+    /// Like [`Session::validate_oauth`], with custom endpoints (for tests).
+    pub fn validate_oauth_with_endpoints(
+        mut tokens: crate::oauth::OAuthTokens,
+        oauth_cfg: &crate::config::OAuthConfig,
+        endpoints: crate::oauth::OAuthEndpoints,
+        persist: bool,
+    ) -> Result<Session> {
+        let client_id = oauth_cfg.effective_client_id().unwrap_or_default();
+        let old_key = tokens.cache_key();
+        let mut refreshed = false;
+
+        if tokens.is_expired_or_expiring(crate::oauth::REFRESH_MARGIN_SECS) {
+            if let Some(rt) = tokens.refresh_token.clone() {
+                if !client_id.is_empty() {
+                    tokens = crate::oauth::refresh_tokens(&endpoints, &client_id, &rt)?;
+                    refreshed = true;
+                }
+            }
+        }
+
+        let profile = match crate::oauth::fetch_userinfo(&endpoints, &tokens.access_token) {
+            Ok(p) => p,
+            Err(first_err) => {
+                if !refreshed && !client_id.is_empty() {
+                    if let Some(rt) = tokens.refresh_token.clone() {
+                        tokens = crate::oauth::refresh_tokens(&endpoints, &client_id, &rt)?;
+                        refreshed = true;
+                        crate::oauth::fetch_userinfo(&endpoints, &tokens.access_token)?
+                    } else {
+                        return Err(first_err);
+                    }
+                } else {
+                    return Err(first_err);
+                }
+            }
+        };
+
+        if persist && refreshed {
+            crate::oauth::persist_refreshed_tokens(&tokens, &old_key, profile.id);
+        }
+
+        Ok(Session {
+            auth: SessionAuth::OAuth {
+                tokens: Arc::new(Mutex::new(tokens)),
+                client_id,
+                endpoints,
+            },
+            agent: session_agent(),
+            csrf: Arc::new(Mutex::new(None)),
+            persist,
+            profile,
+        })
+    }
+
+    /// How this session authenticates with Roblox.
+    pub fn auth_method(&self) -> AuthMethod {
+        match &self.auth {
+            SessionAuth::OAuth { .. } => AuthMethod::OAuth,
+            SessionAuth::Cookie(_) => AuthMethod::Cookie,
+        }
+    }
+
+    /// True if this session uses cookie-free OAuth 2.0 Bearer tokens.
+    pub fn is_oauth(&self) -> bool {
+        self.auth_method() == AuthMethod::OAuth
+    }
+
+    /// Returns a snapshot of the current OAuth tokens, if this is an OAuth session.
+    pub fn oauth_tokens(&self) -> Option<crate::oauth::OAuthTokens> {
+        match &self.auth {
+            SessionAuth::OAuth { tokens, .. } => {
+                Some(tokens.lock().unwrap_or_else(|e| e.into_inner()).clone())
+            }
+            SessionAuth::Cookie(_) => None,
+        }
+    }
+
+    /// Returns the OAuth endpoints for this session (production or test mock).
+    pub fn oauth_endpoints(&self) -> crate::oauth::OAuthEndpoints {
+        match &self.auth {
+            SessionAuth::OAuth { endpoints, .. } => endpoints.clone(),
+            SessionAuth::Cookie(_) => crate::oauth::OAuthEndpoints::default(),
+        }
+    }
+
+    /// Returns a valid OAuth 2.0 access token, refreshing automatically if needed.
+    pub fn access_token(&self) -> Result<String> {
+        let SessionAuth::OAuth {
+            tokens,
+            client_id,
+            endpoints,
+        } = &self.auth
+        else {
+            return Err(Error::new("session is not using OAuth 2.0"));
+        };
+        let mut guard = tokens.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_expired_or_expiring(crate::oauth::REFRESH_MARGIN_SECS) {
+            if let Some(rt) = guard.refresh_token.clone() {
+                if !client_id.is_empty() {
+                    let old_key = guard.cache_key();
+                    let fresh = crate::oauth::refresh_tokens(endpoints, client_id, &rt)?;
+                    if self.persist {
+                        crate::oauth::persist_refreshed_tokens(&fresh, &old_key, self.profile.id);
+                    }
+                    *guard = fresh;
+                }
+            }
+        }
+        Ok(guard.access_token.clone())
+    }
+
+    /// One-way SHA-256 key for `ProfileCache`.
+    pub fn cache_key(&self) -> String {
+        match &self.auth {
+            SessionAuth::OAuth { tokens, .. } => {
+                tokens.lock().unwrap_or_else(|e| e.into_inner()).cache_key()
+            }
+            SessionAuth::Cookie(c) => c.lock().unwrap_or_else(|e| e.into_inner()).cache_key(),
+        }
+    }
+
+    /// Returns the HTTP authentication header `(name, value)` for this session.
+    fn auth_header(&self) -> Result<(&'static str, String)> {
+        match &self.auth {
+            SessionAuth::OAuth { .. } => {
+                let tok = self.access_token()?;
+                Ok(("Authorization", format!("Bearer {tok}")))
+            }
+            SessionAuth::Cookie(_) => Ok(("Cookie", self.held().header())),
+        }
+    }
+
     /// A copy for background threads, so they don't queue on the account's
-    /// lock (shares the connection pool, cookie rotation, and CSRF token).
+    /// lock (shares the connection pool, OAuth token / cookie rotation, and CSRF token).
     pub fn downloader(&self) -> Session {
         Session {
-            cookie: self.cookie.clone(),
+            auth: self.auth.clone(),
             agent: self.agent.clone(),
             csrf: self.csrf.clone(),
             persist: self.persist,
@@ -859,7 +1024,7 @@ impl Session {
     /// a real cookie: nothing about the profile is verified.
     pub fn unchecked(cookie: Cookie, profile: Profile) -> Session {
         Session {
-            cookie: Arc::new(Mutex::new(cookie)),
+            auth: SessionAuth::Cookie(Arc::new(Mutex::new(cookie))),
             agent: session_agent(),
             csrf: Arc::new(Mutex::new(None)),
             persist: false,
@@ -867,34 +1032,34 @@ impl Session {
         }
     }
 
-    /// The cookie as it stands now: Roblox may have rotated it since the
-    /// session was validated.
+    /// The cookie as it stands now (for legacy/mock cookie sessions).
+    /// Returns an empty redacted placeholder for OAuth 2.0 sessions.
     pub fn cookie(&self) -> Cookie {
         self.held()
     }
 
-    /// The value the next request carries.
+    /// The value the next request carries (cookie mode only).
     fn held(&self) -> Cookie {
-        self.cookie
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        match &self.auth {
+            SessionAuth::Cookie(c) => c.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+            SessionAuth::OAuth { .. } => Cookie(String::new()),
+        }
     }
 
     /// Follows a `.ROBLOSECURITY` rotation a reply carried (`Set-Cookie`).
-    /// Roblox rotates the cookie on a cadence of hours to days and rejects
-    /// an outdated one on asset delivery before the other hosts do, so every
-    /// authenticated reply from an allowed HTTPS origin is checked, not just
-    /// the identity call.
     fn apply_rotation(&self, r: &ureq::http::Response<ureq::Body>) {
+        if self.is_oauth() {
+            return;
+        }
         let Some(new) = rotated_cookie(r) else { return };
         self.apply_rotated_cookie(new);
     }
 
     fn apply_rotated_cookie(&self, new: Cookie) {
-        // Hold this through persistence: a later downloader rotation must not
-        // reach storage before this generation and then be overwritten by it.
-        let mut held = self.cookie.lock().unwrap_or_else(|e| e.into_inner());
+        let SessionAuth::Cookie(cookie) = &self.auth else {
+            return;
+        };
+        let mut held = cookie.lock().unwrap_or_else(|e| e.into_inner());
         if held.0 == new.0 {
             return;
         }
@@ -911,7 +1076,8 @@ impl Session {
 
     /// GET with the session and extra request headers.
     pub fn get_with_headers(&self, url: &str, headers: &[(&str, &str)]) -> Result<(u16, String)> {
-        let mut req = self.agent.get(url).header("Cookie", &self.held().header());
+        let (hk, hv) = self.auth_header()?;
+        let mut req = self.agent.get(url).header(hk, &hv);
         for (k, v) in headers {
             req = req.header(*k, *v);
         }
@@ -921,7 +1087,8 @@ impl Session {
     }
 
     pub(crate) fn get_with_timeout(&self, url: &str, timeout: Option<Duration>) -> Result<(u16, String)> {
-        let mut req = self.agent.get(url).header("Cookie", &self.held().header());
+        let (hk, hv) = self.auth_header()?;
+        let mut req = self.agent.get(url).header(hk, &hv);
         if let Some(timeout) = timeout {
             req = req.config().timeout_global(Some(timeout)).build();
         }
@@ -933,10 +1100,11 @@ impl Session {
     /// GET with the session, also returning one reply header (asset
     /// delivery's `roblox-assetversionnumber`).
     pub fn get_with_header(&self, url: &str, header: &str) -> Result<(u16, Option<String>, String)> {
+        let (hk, hv) = self.auth_header()?;
         let r = self
             .agent
             .get(url)
-            .header("Cookie", &self.held().header())
+            .header(hk, &hv)
             .call()?;
         let h = r
             .headers()
@@ -996,7 +1164,8 @@ impl Session {
     ) -> Result<ureq::http::Response<ureq::Body>> {
         let mut req = self.agent.get(url).header("Accept-Encoding", "gzip");
         if with_cookie {
-            req = req.header("Cookie", &self.held().header());
+            let (hk, hv) = self.auth_header()?;
+            req = req.header(hk, &hv);
             let place = PLACE_CONTEXT.load(std::sync::atomic::Ordering::Relaxed);
             if place != 0 {
                 req = req.header("Roblox-Place-Id", &place.to_string());
@@ -1030,8 +1199,9 @@ impl Session {
         if !matches!(method, "GET" | "POST" | "DELETE") { return Err(Error::new("unsupported engine data HTTP method")); }
         for _ in 0..=CSRF_MAX_RETRIES {
             let token = self.csrf.lock().ok().and_then(|g| g.clone());
+            let (hk, hv) = self.auth_header()?;
             let mut request = ureq::http::Request::builder().method(method).uri(url)
-                .header("Cookie", self.held().header());
+                .header(hk, hv);
             for (k,v) in extra { request = request.header(*k,*v); }
             if method != "GET" { if let Some(token) = &token { request = request.header("X-CSRF-TOKEN", token); } }
             let request = request.body(body).map_err(|_|Error::new("invalid engine data HTTP request"))?;
@@ -1080,7 +1250,8 @@ impl Session {
             let token = self.csrf.lock().ok().and_then(|g| g.clone());
             let mut req = ureq::http::Request::builder().method(method).uri(url);
             if send_cookie {
-                req = req.header("Cookie", self.held().header());
+                let (hk, hv) = self.auth_header()?;
+                req = req.header(hk, hv);
             }
             for (k, v) in headers {
                 if k.eq_ignore_ascii_case("cookie")
@@ -1168,10 +1339,11 @@ impl Session {
         let started = std::time::Instant::now();
         for _ in 0..=CSRF_MAX_RETRIES {
             let token = self.csrf.lock().ok().and_then(|g| g.clone());
+            let (hk, hv) = self.auth_header()?;
             let mut req = self
                 .agent
                 .post(url)
-                .header("Cookie", &self.held().header())
+                .header(hk, &hv)
                 .header("Content-Type", content_type);
             for (k, v) in extra {
                 req = req.header(*k, *v);
@@ -1227,10 +1399,11 @@ impl Session {
         let started = Instant::now();
         for _ in 0..=CSRF_MAX_RETRIES {
             let token = self.csrf.lock().ok().and_then(|g| g.clone());
+            let (hk, hv) = self.auth_header()?;
             let mut req = ureq::http::Request::builder()
                 .method(method)
                 .uri(url)
-                .header("Cookie", self.held().header())
+                .header(hk, hv)
                 .header("Content-Type", content_type);
             if let Some(t) = &token {
                 req = req.header("X-CSRF-TOKEN", t);
@@ -1260,8 +1433,24 @@ impl Session {
         Err(Error::new("Roblox kept refusing the CSRF token"))
     }
 
-    /// The signed-in person's avatar description (avatar.roblox.com/v1/avatar).
+    /// The signed-in person's avatar description.
+    /// For OAuth 2.0 sessions, uses the public user avatar endpoint (no cookie needed).
     pub fn avatar_json(&self) -> Result<serde_json::Value> {
+        if self.is_oauth() {
+            let url = format!(
+                "https://avatar.roblox.com/v1/users/{}/avatar",
+                self.profile.id
+            );
+            let r = self.agent.get(&url).call()?;
+            let (status, text) = text_of(r)?;
+            if status != 200 {
+                return Err(Error(format!(
+                    "avatar.roblox.com/v1/users/{}/avatar returned HTTP {status}",
+                    self.profile.id
+                )));
+            }
+            return Ok(serde_json::from_str(&text)?);
+        }
         let (status, text) = self.get(MY_AVATAR_URL)?;
         if status != 200 {
             return Err(Error(format!(
@@ -1307,6 +1496,9 @@ impl Session {
     /// a session that has not talked to a rotating endpoint since the value
     /// went stale.
     pub fn refresh_cookie(&self) -> Result<bool> {
+        if self.is_oauth() {
+            return Ok(false);
+        }
         let before = self.held();
         let (status, _) = self.get(AUTHENTICATED_URL)?;
         Ok(status == 200 && self.held().0 != before.0)
@@ -1370,10 +1562,11 @@ impl Session {
         let place_str = (place != 0).then(|| place.to_string());
         for _ in 0..=CSRF_MAX_RETRIES {
             let token = self.csrf.lock().ok().and_then(|g| g.clone());
+            let (hk, hv) = self.auth_header()?;
             let mut req = self
                 .agent
                 .post(crate::api::PUBLIC_ASSET_BATCH_URL)
-                .header("Cookie", &self.held().header())
+                .header(hk, &hv)
                 .header("Content-Type", "application/json")
                 .header("Accept", "application/json");
             if let Some(p) = &place_str {
@@ -1425,7 +1618,8 @@ impl Session {
         // (`Roblox-Place-Id`): assets the place's creator owns (private
         // animations, audio) are then served to its collaborators.
         let place = PLACE_CONTEXT.load(std::sync::atomic::Ordering::Relaxed);
-        let mut req = self.agent.get(&url).header("Cookie", &self.held().header());
+        let (hk, hv) = self.auth_header()?;
+        let mut req = self.agent.get(&url).header(hk, &hv);
         if place != 0 {
             req = req.header("Roblox-Place-Id", &place.to_string());
         }
@@ -1580,9 +1774,17 @@ impl Session {
                 redirects == 0
             };
             let held = self.held();
+            let auth_hdr = if attach_cookie {
+                Some(self.auth_header().map_err(|e| e.0)?)
+            } else {
+                None
+            };
             let filtered_headers = headers
                 .iter()
-                .filter(|(k, _)| !k.trim().eq_ignore_ascii_case("cookie"));
+                .filter(|(k, _)| {
+                    !k.trim().eq_ignore_ascii_case("cookie")
+                        && !k.trim().eq_ignore_ascii_case("authorization")
+                });
 
             let result = match current_method.as_str() {
                 "GET" => {
@@ -1590,8 +1792,8 @@ impl Session {
                     for (k, v) in filtered_headers {
                         req = req.header(k.as_str(), v.as_str());
                     }
-                    if attach_cookie {
-                        req = req.header("Cookie", &held.header());
+                    if let Some((hk, hv)) = &auth_hdr {
+                        req = req.header(*hk, hv.as_str());
                     }
                     req.call()
                 }
@@ -1600,8 +1802,8 @@ impl Session {
                     for (k, v) in filtered_headers {
                         req = req.header(k.as_str(), v.as_str());
                     }
-                    if attach_cookie {
-                        req = req.header("Cookie", &held.header());
+                    if let Some((hk, hv)) = &auth_hdr {
+                        req = req.header(*hk, hv.as_str());
                     }
                     req.call()
                 }
@@ -1610,8 +1812,8 @@ impl Session {
                     for (k, v) in filtered_headers {
                         req = req.header(k.as_str(), v.as_str());
                     }
-                    if attach_cookie {
-                        req = req.header("Cookie", &held.header());
+                    if let Some((hk, hv)) = &auth_hdr {
+                        req = req.header(*hk, hv.as_str());
                     }
                     req.send(current_body.unwrap_or(&[]))
                 }
@@ -1620,8 +1822,8 @@ impl Session {
                     for (k, v) in filtered_headers {
                         req = req.header(k.as_str(), v.as_str());
                     }
-                    if attach_cookie {
-                        req = req.header("Cookie", &held.header());
+                    if let Some((hk, hv)) = &auth_hdr {
+                        req = req.header(*hk, hv.as_str());
                     }
                     req.send(current_body.unwrap_or(&[]))
                 }
@@ -1630,8 +1832,8 @@ impl Session {
                     for (k, v) in filtered_headers {
                         req = req.header(k.as_str(), v.as_str());
                     }
-                    if attach_cookie {
-                        req = req.header("Cookie", &held.header());
+                    if let Some((hk, hv)) = &auth_hdr {
+                        req = req.header(*hk, hv.as_str());
                     }
                     req.send(current_body.unwrap_or(&[]))
                 }
@@ -1644,7 +1846,9 @@ impl Session {
                 Ok(r) => r,
                 Err(e) => {
                     let msg = e.to_string();
-                    if held.appears_in(&msg) {
+                    let secret_leaked = held.appears_in(&msg)
+                        || self.oauth_tokens().is_some_and(|t| t.appears_in(&msg));
+                    if secret_leaked {
                         return Err("HTTP request failed (sensitive details redacted)".into());
                     }
                     return Err(msg);

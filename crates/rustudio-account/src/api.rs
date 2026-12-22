@@ -6,7 +6,8 @@ use std::io::Read;
 use serde::Serialize;
 
 use crate::config::AccountConfig;
-use crate::session::{self, Cookie, CookieSource, ProfileCache, Session};
+use crate::oauth::{self, OAuthTokens};
+use crate::session::{self, AuthMethod, Cookie, CookieSource, ProfileCache, Session};
 use crate::{Error, Result};
 
 /// Public develop endpoints used for experience and place names.
@@ -429,16 +430,15 @@ pub enum SignedOut {
 impl SignedOut {
     pub fn describe(&self) -> String {
         match self {
-            SignedOut::NoCookie => format!(
-                "signed out (no session: put the .ROBLOSECURITY value in {} with mode 600)",
-                session::cookie_file().display()
-            ),
+            SignedOut::NoCookie => {
+                "signed out (not signed in — use Sign in with Roblox)".to_string()
+            }
             SignedOut::Rejected(why) => why.clone(),
         }
     }
 }
 
-/// The signed-in account: one session cookie, validated with Roblox.
+/// The signed-in account (OAuth 2.0 PKCE session, validated with Roblox).
 pub struct Client {
     pub config: AccountConfig,
     pub session: Session,
@@ -446,27 +446,43 @@ pub struct Client {
 }
 
 impl Client {
-    /// Opens the session: the cookie from the keyring (or the import file
-    /// unless the person signed out), validated against
-    /// users.roblox.com/v1/users/authenticated. The profile and the avatar
-    /// description are cached for display, keyed to the cookie.
+    /// Opens the session from the system keyring's OAuth 2.0 tokens, validated
+    /// against `apis.roblox.com/oauth/v1/userinfo` (refreshing automatically
+    /// if expired). No `.ROBLOSECURITY` cookie is ever read or required.
     pub fn open(config: AccountConfig) -> std::result::Result<Client, SignedOut> {
-        let loaded = session::load_cookie(!config.signed_out)
-            .map_err(|e| SignedOut::Rejected(format!("{} ({e})", session::SIGNED_OUT)))?;
-        let Some((cookie, source)) = loaded else {
+        if config.signed_out {
+            return Err(SignedOut::NoCookie);
+        }
+        let Some((tokens, source)) = oauth::load_tokens_with_source() else {
             return Err(SignedOut::NoCookie);
         };
-        Self::open_with(config, cookie, source)
+        Self::open_with_oauth(config, tokens, source)
     }
 
-    /// Validates a given cookie (tests use a made-up one).
+    /// Validates an OAuth 2.0 token bundle with Roblox and populates `ProfileCache`.
+    pub fn open_with_oauth(
+        config: AccountConfig,
+        tokens: OAuthTokens,
+        source: CookieSource,
+    ) -> std::result::Result<Client, SignedOut> {
+        let session = Session::validate_oauth(tokens, &config.oauth)
+            .map_err(|e| SignedOut::Rejected(e.0))?;
+        Ok(Self::finish_open(config, session, source))
+    }
+
+    /// Validates a given cookie (kept for local mock tests).
     pub fn open_with(
         config: AccountConfig,
         cookie: Cookie,
         source: CookieSource,
     ) -> std::result::Result<Client, SignedOut> {
         let session = Session::validate(cookie).map_err(|e| SignedOut::Rejected(e.0))?;
-        let cached_entry = ProfileCache::load(&session.cookie());
+        Ok(Self::finish_open(config, session, source))
+    }
+
+    fn finish_open(config: AccountConfig, session: Session, source: CookieSource) -> Client {
+        let key = session.cache_key();
+        let cached_entry = ProfileCache::load_by_key(&key);
         let (avatar, avatar_fetched_at) = if let Some(av) = cached_entry.as_ref().and_then(|c| c.avatar.clone()) {
             let prev_ts = cached_entry.as_ref().and_then(|c| c.avatar_fetched_at);
             // Reuse the cached avatar immediately so startup sign-in doesn't
@@ -475,10 +491,10 @@ impl Client {
             let bg = session.downloader();
             std::thread::spawn(move || {
                 if let Ok(fresh) = bg.avatar_json() {
-                    let c = bg.cookie();
-                    if ProfileCache::load(&c).is_some() {
+                    let k = bg.cache_key();
+                    if ProfileCache::load_by_key(&k).is_some() {
                         let _ = ProfileCache {
-                            key: c.cache_key(),
+                            key: k,
                             profile: bg.profile.clone(),
                             avatar: Some(fresh),
                             avatar_fetched_at: Some(session::unix_now_secs()),
@@ -494,23 +510,29 @@ impl Client {
             (fetched, ts)
         };
         let _ = ProfileCache {
-            key: session.cookie().cache_key(),
+            key,
             profile: session.profile.clone(),
             avatar,
             avatar_fetched_at,
         }
         .save();
-        Ok(Client {
+        Client {
             config,
             session,
             source,
-        })
+        }
     }
 
-    /// The display cache of the cookie the keyring holds now, if it is the
-    /// cached one (shown while the session is being checked).
+    /// How this client authenticates with Roblox.
+    pub fn auth_method(&self) -> AuthMethod {
+        self.session.auth_method()
+    }
+
+    /// The display cache of the OAuth session currently in the keyring, if any
+    /// (shown while the session is being checked).
     pub fn cached_profile() -> Option<ProfileCache> {
-        ProfileCache::load(&session::keyring_cookie()?)
+        let tokens = oauth::load_tokens()?;
+        ProfileCache::load_by_key(&tokens.cache_key())
     }
 
     pub fn who(&self) -> String {
@@ -524,13 +546,12 @@ impl Client {
     /// Disk cache TTL (seconds) for `avatar.roblox.com/v2/avatar/avatar`.
     pub const AVATAR_CACHE_TTL_SECS: u64 = 15;
 
-    /// Always re-fetches `https://avatar.roblox.com/v2/avatar/avatar` and updates
-    /// `session.json` with a fresh timestamp.
+    /// Always re-fetches the user's avatar description and updates `session.json`.
     pub fn fetch_avatar_json_fresh(&self) -> Result<serde_json::Value> {
-        let c = self.session.cookie();
+        let key = self.session.cache_key();
         let v = self.session.avatar_json()?;
         let _ = ProfileCache {
-            key: c.cache_key(),
+            key,
             profile: self.session.profile.clone(),
             avatar: Some(v.clone()),
             avatar_fetched_at: Some(session::unix_now_secs()),
@@ -539,12 +560,12 @@ impl Client {
         Ok(v)
     }
 
-    /// The signed-in person's avatar description (`avatar.roblox.com/v2/avatar/avatar`),
-    /// served from `session.json` while fresh (within `AVATAR_CACHE_TTL_SECS`)
-    /// and re-fetched when stale, falling back to the cached copy on network error.
+    /// The signed-in person's avatar description, served from `session.json`
+    /// while fresh (within `AVATAR_CACHE_TTL_SECS`) and re-fetched when stale,
+    /// falling back to the cached copy on network error.
     pub fn avatar_json(&self) -> Result<serde_json::Value> {
-        let c = self.session.cookie();
-        let cached = ProfileCache::load(&c);
+        let key = self.session.cache_key();
+        let cached = ProfileCache::load_by_key(&key);
         if let Some(entry) = &cached {
             if entry.is_avatar_fresh(Self::AVATAR_CACHE_TTL_SECS) {
                 if let Some(v) = &entry.avatar {
@@ -701,16 +722,32 @@ impl Client {
         crate::cloud::rename_place(&self.session, &crate::Endpoints::default(), place, name)
     }
 
-    /// Saves or publishes a place through the signed-in session and returns
-    /// the confirmed revision number. The place ID identifies the upload target.
+    /// Saves or publishes a place and returns the confirmed revision number.
+    /// Uses Roblox Open Cloud Place Publishing API when signed in with OAuth 2.0.
     pub fn publish_place(
         &self,
-        _universe_id: u64,
+        universe_id: u64,
         place_id: u64,
         version_type: VersionType,
         rbxl: &[u8],
         is_xml: bool,
     ) -> Result<PublishResult> {
+        if self.session.is_oauth() {
+            let token = self.session.access_token()?;
+            let version_number = oauth::publish_place_open_cloud(
+                &self.session.oauth_endpoints(),
+                &token,
+                universe_id,
+                place_id,
+                version_type,
+                rbxl,
+                is_xml,
+            )?;
+            return Ok(PublishResult {
+                version_number,
+                via: "oauth2",
+            });
+        }
         let version_number = crate::cloud::upload_place(
             &self.session,
             &crate::Endpoints::default().apis,
@@ -724,11 +761,29 @@ impl Client {
 
     /// Keeps this session as a saved account (account switching).
     pub fn remember_account(&self) -> Result<()> {
+        if let Some(tokens) = self.session.oauth_tokens() {
+            return oauth::account_store_tokens(self.session.profile.id, &tokens);
+        }
         session::account_store(self.session.profile.id, &self.session.cookie())
     }
 
-    /// Signs in with a pasted `.ROBLOSECURITY` value: validated first, then
-    /// made the active session and saved for switching.
+    /// Signs in with a fresh OAuth 2.0 token bundle from [`oauth::OAuthFlow`]:
+    /// validates via `/oauth/v1/userinfo`, stores in the login keyring as the
+    /// active session, and saves for account switching.
+    pub fn sign_in_oauth(
+        config: AccountConfig,
+        tokens: OAuthTokens,
+    ) -> std::result::Result<Client, SignedOut> {
+        let mut c = Self::open_with_oauth(config, tokens, CookieSource::Keyring)?;
+        if let Some(tok) = c.session.oauth_tokens() {
+            c.source = oauth::store_tokens_with_source(&tok)
+                .map_err(|e| SignedOut::Rejected(format!("signed in, but {e}")))?;
+        }
+        let _ = c.remember_account();
+        Ok(c)
+    }
+
+    /// Legacy helper kept for mock/internal callers.
     pub fn sign_in_with(config: AccountConfig, raw: &str) -> std::result::Result<Client, SignedOut> {
         let cookie = Cookie::new(raw).ok_or(SignedOut::NoCookie)?;
         let mut c = Self::open_with(config, cookie, CookieSource::Keyring)?;
@@ -739,31 +794,47 @@ impl Client {
         Ok(c)
     }
 
-    /// Switches to a saved account: its session becomes the active one and
-    /// is checked with Roblox.
+    /// Switches to a saved account: its OAuth 2.0 session becomes the active
+    /// one and is validated/refreshed with Roblox.
     pub fn switch_to(config: AccountConfig, user_id: u64) -> std::result::Result<Client, SignedOut> {
-        let cookie = session::account_cookie(user_id).ok_or_else(|| {
-            SignedOut::Rejected("that account's saved session is gone from the login keyring; sign in to it again".into())
+        let tokens = oauth::account_tokens(user_id).ok_or_else(|| {
+            SignedOut::Rejected("that account's saved OAuth session is gone from the login keyring; sign in to it again".into())
         })?;
-        let mut c = Self::open_with(config, cookie, CookieSource::Keyring)?;
+        let mut c = Self::open_with_oauth(config, tokens, CookieSource::Keyring)?;
         if c.session.profile.id != user_id {
             return Err(SignedOut::Rejected("the saved session belongs to another account".into()));
         }
-        session::mark_file_seen();
-        c.source = session::keyring_store_with_source(&c.session.cookie())
-            .map_err(|e| SignedOut::Rejected(format!("signed in, but {e}")))?;
+        if let Some(tok) = c.session.oauth_tokens() {
+            c.source = oauth::store_tokens_with_source(&tok)
+                .map_err(|e| SignedOut::Rejected(format!("signed in, but {e}")))?;
+        }
         Ok(c)
     }
 
     /// Removes a saved account (its keyring entry).
     pub fn forget_account(user_id: u64) {
+        oauth::account_forget_tokens(user_id);
         session::account_forget(user_id);
     }
 
-    /// Signs out: the keyring copy and the display cache go, and the import
-    /// file isn't read again until the person signs in.
+    /// Signs out: revokes the active OAuth token with Roblox (best-effort),
+    /// removes keyring entries and display cache, and marks `signed_out = true`.
     pub fn sign_out(mut config: AccountConfig) -> Result<()> {
-        session::keyring_clear()?;
+        if let Some(tokens) = oauth::load_tokens() {
+            if let Some(client_id) = config.oauth.effective_client_id() {
+                let to_revoke = tokens
+                    .refresh_token
+                    .as_deref()
+                    .unwrap_or(&tokens.access_token);
+                let _ = oauth::revoke_token(
+                    &oauth::OAuthEndpoints::default(),
+                    &client_id,
+                    to_revoke,
+                );
+            }
+        }
+        oauth::clear_tokens()?;
+        let _ = session::keyring_clear();
         ProfileCache::clear();
         config.signed_out = true;
         config.save()

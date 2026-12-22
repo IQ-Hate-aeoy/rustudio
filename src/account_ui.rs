@@ -1,9 +1,7 @@
-//! Roblox account window (docs/AUTH.md): one sign-in, the session cookie from the
-//! login keyring (imported once from ~/.config/rustudio/roblox-cookie), or
-//! browser storage on web via the same-origin Roblox relay.
-//! Network and storage work runs asynchronously; results come back over a
-//! channel and are polled each frame. The cookie never reaches this module:
-//! it stays inside rustudio_account's Session.
+//! Roblox account window (docs/AUTH.md): cookie-free OAuth 2.0 (PKCE)
+//! sign-in via the system browser and Open Cloud APIs, with tokens stored in
+//! the system login keyring. Network and keyring work runs asynchronously;
+//! tokens never reach this module.
 
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen::JsCast;
@@ -121,14 +119,13 @@ impl Editor {
         let esc = ctx.input(|i| i.key_pressed(egui::Key::Escape));
         if outside || esc {
             self.game.account.open = false;
-            // On mobile/web, keep an in-flight Quick Sign-in alive when tapping
+            // On mobile/web, keep an in-flight OAuth sign-in alive when tapping
             // outside or switching to the Roblox tab; only Cancel or Esc aborts it.
             if (!touch && !cfg!(target_arch = "wasm32")) || esc {
-                if let Some(q) = &self.game.account.quick {
-                    q.cancel();
+                if let Some(flow) = &self.game.account.oauth_flow {
+                    flow.cancel();
                 }
                 self.game.account.adding = false;
-                self.game.account.cookie_input.clear();
                 self.game.account.add_error = None;
             }
         }
@@ -198,6 +195,7 @@ impl Editor {
             });
             if let SessionState::SignedOut(why) = &a.state {
                 if why != "signed out"
+                    && !why.starts_with("signed out (not signed in")
                     && !why.starts_with("signed out (no session:")
                     && why != "signed out (session closed for this run)"
                 {
@@ -229,170 +227,238 @@ impl Editor {
         }
 
         if a.adding || (!signed && !checking && accounts.is_empty()) {
-            // Add account: one field, one button.
+            a.sync_oauth_inputs();
+            let configured = a.oauth_configured();
+            let redirect_uri = a.oauth_redirect_uri();
+
             pad(ui, 14.0, 12.0, |ui| {
-                ui.label(RichText::new("Add account").size(13.0).strong().color(theme::text()));
-                ui.add_space(8.0);
-                let field = ui.horizontal(|ui| {
-                    let paste_w = if touch { 52.0 } else { 0.0 };
-                    let te = ui.add(
-                        egui::TextEdit::singleline(&mut a.cookie_input)
-                            .password(true)
-                            .hint_text("Paste .ROBLOSECURITY cookie")
-                            .margin(egui::vec2(8.0, 6.0))
-                            .desired_width((ui.available_width() - paste_w - if paste_w > 0.0 { 6.0 } else { 0.0 }).max(120.0)),
-                    );
-                    if touch {
-                        if ui.add_sized([48.0, 26.0], egui::Button::new("Paste")).clicked() {
-                            if let Some(clip) = crate::android_bridge::clipboard_get() {
-                                if !clip.trim().is_empty() {
-                                    a.cookie_input = clip.trim().to_string();
-                                }
-                            }
-                        }
-                    }
-                    te
-                }).inner;
-                if !touch
-                    && a.adding
-                    && a.cookie_input.is_empty()
-                    && !field.has_focus()
-                    && a.add_error.is_none()
-                {
-                    field.request_focus();
-                }
-                ui.add_space(6.0);
                 ui.label(
-                    RichText::new("From a browser signed in to roblox.com")
+                    RichText::new("Sign in with Roblox (OAuth 2.0)")
+                        .size(13.0)
+                        .strong()
+                        .color(theme::text()),
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("Cookie-free browser login with PKCE and automatic token refresh.")
                         .size(11.5)
                         .color(theme::text_dim()),
                 );
-                if let Some(e) = &a.add_error {
-                    ui.add_space(6.0);
-                    ui.label(RichText::new(e).size(12.0).color(theme::error()));
-                }
                 ui.add_space(10.0);
-                if let Some(q) = &mut a.quick {
-                    let code = q.code.lock().unwrap().clone();
-                    let note = q.note.lock().unwrap().clone();
+
+                if let Some(flow) = &mut a.oauth_flow {
+                    let auth_url = flow.authorize_url.lock().unwrap().clone();
+                    let note = flow.note.lock().unwrap().clone();
                     egui::Frame::new()
-                        .fill(theme::panel_dark())
+                        .fill(theme::panel_alt())
+                        .stroke(egui::Stroke::new(1.0, theme::divider()))
+                        .corner_radius(6.0)
                         .inner_margin(egui::Margin::same(10))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             ui.vertical_centered(|ui| {
-                                match &code {
-                                    Some(c) => {
-                                        ui.label(RichText::new("Enter this code on Roblox").size(12.0).color(theme::text_dim()));
-                                        ui.add_space(4.0);
-                                        ui.label(RichText::new(c).size(26.0).monospace().strong().color(theme::text()));
-                                        ui.add_space(6.0);
-                                        if web_or_touch {
-                                            ui.horizontal(|ui| {
-                                                if ui
-                                                    .add(
-                                                        egui::Button::new(RichText::new("Copy code").size(12.0).color(theme::text()))
-                                                            .fill(theme::panel_alt())
-                                                            .min_size(egui::vec2(96.0, 28.0)),
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    crate::android_bridge::clipboard_set(c);
-                                                    ui.ctx().copy_text(c.clone());
-                                                }
-                                                if ui
-                                                    .add(
-                                                        egui::Button::new(RichText::new("Open Roblox ↗").size(12.0).color(theme::text_on(theme::accent())))
-                                                            .fill(theme::accent())
-                                                            .min_size(egui::vec2(118.0, 28.0)),
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    crate::android_bridge::clipboard_set(c);
-                                                    ui.ctx().copy_text(c.clone());
-                                                    if cfg!(any(target_os = "android", target_os = "ios")) || cfg!(target_arch = "wasm32") {
-                                                        crate::android_bridge::open_url(
-                                                            rustudio_account::quick_login::CONFIRM_URL,
-                                                        );
-                                                    } else {
-                                                        ui.ctx().open_url(egui::OpenUrl::new_tab(
-                                                            rustudio_account::quick_login::CONFIRM_URL,
-                                                        ));
-                                                    }
-                                                }
-                                            });
-                                        } else if ui.link(RichText::new("Open the page again").size(11.5)).clicked() {
-                                            q.opened = false;
+                                ui.add(egui::Spinner::new().size(16.0).color(theme::accent()));
+                                ui.add_space(6.0);
+                                ui.label(RichText::new(note).size(11.5).color(theme::text()));
+                                if let Some(url) = &auth_url {
+                                    ui.add_space(8.0);
+                                    ui.horizontal(|ui| {
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new("Copy link")
+                                                        .size(12.0)
+                                                        .color(theme::text()),
+                                                )
+                                                .fill(theme::panel_dark())
+                                                .min_size(egui::vec2(96.0, 26.0)),
+                                            )
+                                            .clicked()
+                                        {
+                                            crate::android_bridge::clipboard_set(url);
+                                            ui.ctx().copy_text(url.clone());
                                         }
-                                    }
-                                    None => {
-                                        ui.add(egui::Spinner::new().size(14.0).color(theme::text_dim()));
-                                    }
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new("Open Roblox ↗")
+                                                        .size(12.0)
+                                                        .color(theme::text_on(theme::accent())),
+                                                )
+                                                .fill(theme::accent())
+                                                .min_size(egui::vec2(118.0, 26.0)),
+                                            )
+                                            .clicked()
+                                        {
+                                            if web_or_touch {
+                                                crate::android_bridge::open_url(url);
+                                            } else {
+                                                ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+                                            }
+                                        }
+                                    });
                                 }
-                                ui.add_space(4.0);
-                                ui.label(RichText::new(note).size(11.5).color(theme::text_dim()));
                             });
                         });
-                    if let Some(c) = &code {
-                        if !q.opened {
-                            q.opened = true;
+                    if let Some(url) = &auth_url {
+                        if !flow.opened {
+                            flow.opened = true;
                             if web_or_touch {
-                                // Copy code automatically and let the user tap "Open Roblox"
-                                // (mobile/browser popup blockers block async window.open).
-                                crate::android_bridge::clipboard_set(c);
+                                crate::android_bridge::open_url(url);
                             } else {
-                                ui.ctx().open_url(egui::OpenUrl::new_tab(rustudio_account::quick_login::CONFIRM_URL));
+                                ui.ctx().open_url(egui::OpenUrl::new_tab(url));
                             }
                         }
                     }
-                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(300));
-                } else if auth_mode == AuthHostMode::Full {
-                    let browser = ui.add_enabled(
-                        !a.busy(),
-                        egui::Button::new(RichText::new("Sign in with your browser").color(theme::text()))
-                            .min_size(egui::vec2(ui.available_width(), 26.0)),
-                    );
-                    ui.add_space(4.0);
-                    ui.label(
-                        RichText::new("Shows a code to confirm on roblox.com, in the browser you're signed in to")
-                            .size(11.5)
-                            .color(theme::text_dim()),
-                    );
-                    if browser.clicked() {
-                        todo = Some(Do::BrowserSignIn);
-                    }
-                }
-                ui.add_space(10.0);
-                let mut go = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                let row = egui::vec2(ui.available_width(), 26.0);
-                ui.allocate_ui_with_layout(row, egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    let ready = !a.busy() && !a.cookie_input.trim().is_empty();
-                    let label = if a.busy() { "Signing in…" } else { "Sign in" };
-                    go |= ui
-                        .add_enabled(
-                            ready,
-                            egui::Button::new(RichText::new(label).color(theme::text_on(theme::accent())))
-                                .fill(theme::accent())
-                                .min_size(egui::vec2(76.0, 26.0)),
-                        )
-                        .clicked();
-                    if (signed || !accounts.is_empty() || a.quick.is_some())
-                        && ui
-                            .add(egui::Button::new("Cancel").fill(egui::Color32::TRANSPARENT).min_size(egui::vec2(64.0, 26.0)))
+                    ui.ctx()
+                        .request_repaint_after(std::time::Duration::from_millis(250));
+                } else {
+                    if !configured || a.show_oauth_settings {
+                        ui.label(
+                            RichText::new("OAuth 2.0 Client ID")
+                                .size(11.5)
+                                .color(theme::text_dim()),
+                        );
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            let paste_w = if touch { 52.0 } else { 0.0 };
+                            ui.add(
+                                egui::TextEdit::singleline(&mut a.oauth_client_id)
+                                    .hint_text("Roblox Creator Dashboard Client ID")
+                                    .margin(egui::vec2(8.0, 6.0))
+                                    .desired_width(
+                                        (ui.available_width()
+                                            - paste_w
+                                            - if paste_w > 0.0 { 6.0 } else { 0.0 })
+                                        .max(120.0),
+                                    ),
+                            );
+                            if touch
+                                && ui
+                                    .add_sized([48.0, 26.0], egui::Button::new("Paste"))
+                                    .clicked()
+                            {
+                                if let Some(clip) = crate::android_bridge::clipboard_get() {
+                                    if !clip.trim().is_empty() {
+                                        a.oauth_client_id = clip.trim().to_string();
+                                    }
+                                }
+                            }
+                        });
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!("Redirect URI: {redirect_uri}"))
+                                    .size(11.0)
+                                    .monospace()
+                                    .color(theme::text_dim()),
+                            );
+                            if ui
+                                .small_button("Copy")
+                                .on_hover_text("Copy redirect URI for Roblox Creator Dashboard")
+                                .clicked()
+                            {
+                                crate::android_bridge::clipboard_set(&redirect_uri);
+                                ui.ctx().copy_text(redirect_uri.clone());
+                            }
+                        });
+                        ui.add_space(4.0);
+                        let adv_label = if a.show_advanced_oauth {
+                            "Hide advanced OAuth settings"
+                        } else {
+                            "Advanced (port & scopes)…"
+                        };
+                        if ui
+                            .link(RichText::new(adv_label).size(11.5))
                             .clicked()
-                    {
-                        if let Some(q) = &a.quick {
-                            q.cancel();
+                        {
+                            a.show_advanced_oauth = !a.show_advanced_oauth;
                         }
-                        a.adding = false;
-                        a.cookie_input.clear();
-                        a.add_error = None;
+                        if a.show_advanced_oauth {
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new("Callback port")
+                                    .size(11.0)
+                                    .color(theme::text_dim()),
+                            );
+                            ui.add(
+                                egui::TextEdit::singleline(&mut a.oauth_redirect_port)
+                                    .hint_text("51917")
+                                    .margin(egui::vec2(6.0, 4.0))
+                                    .desired_width(ui.available_width()),
+                            );
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new("Scopes")
+                                    .size(11.0)
+                                    .color(theme::text_dim()),
+                            );
+                            ui.add(
+                                egui::TextEdit::singleline(&mut a.oauth_scopes)
+                                    .hint_text(rustudio_account::DEFAULT_SCOPES)
+                                    .margin(egui::vec2(6.0, 4.0))
+                                    .desired_width(ui.available_width()),
+                            );
+                        }
+                        ui.add_space(8.0);
+                    } else if ui
+                        .link(RichText::new("Configure OAuth 2.0 App…").size(11.5))
+                        .clicked()
+                    {
+                        a.show_oauth_settings = true;
                     }
-                });
-                if go && !a.busy() && !a.cookie_input.trim().is_empty() {
-                    a.add_account();
+
+                    if let Some(e) = &a.add_error {
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(e).size(12.0).color(theme::error()));
+                        ui.add_space(6.0);
+                    }
+
+                    if auth_mode == AuthHostMode::Full {
+                        let ready = !a.busy() && a.oauth_configured();
+                        let label = if a.busy() {
+                            "Signing in…"
+                        } else {
+                            "Sign in with Roblox ↗"
+                        };
+                        let browser = ui.add_enabled(
+                            ready,
+                            egui::Button::new(
+                                RichText::new(label).color(theme::text_on(theme::accent())),
+                            )
+                            .fill(theme::accent())
+                            .min_size(egui::vec2(ui.available_width(), 28.0)),
+                        );
+                        if browser.clicked() {
+                            todo = Some(Do::BrowserSignIn);
+                        }
+                    }
                 }
+
+                ui.add_space(8.0);
+                let row = egui::vec2(ui.available_width(), 26.0);
+                ui.allocate_ui_with_layout(
+                    row,
+                    egui::Layout::right_to_left(egui::Align::Center),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if (signed || !accounts.is_empty() || a.oauth_flow.is_some())
+                            && ui
+                                .add(
+                                    egui::Button::new("Cancel")
+                                        .fill(egui::Color32::TRANSPARENT)
+                                        .min_size(egui::vec2(64.0, 26.0)),
+                                )
+                                .clicked()
+                        {
+                            if let Some(flow) = &a.oauth_flow {
+                                flow.cancel();
+                            }
+                            a.adding = false;
+                            a.add_error = None;
+                        }
+                    },
+                );
             });
         } else {
             // Other accounts: click to switch.
@@ -482,9 +548,9 @@ impl Editor {
                     "browser storage"
                 } else {
                     match a.source {
-                        Some(CookieSource::Keyring) | Some(CookieSource::File { imported: true }) => "login keyring",
-                        Some(CookieSource::LocalFile) => "local file",
-                        _ => "cookie file",
+                        Some(CookieSource::Keyring) | Some(CookieSource::File { imported: true }) => "OAuth 2.0 · login keyring",
+                        Some(CookieSource::LocalFile) => "OAuth 2.0 · local file",
+                        _ => "OAuth 2.0",
                     }
                 };
                 ui.label(RichText::new(format!("{id}  ·  {avatar}  ·  {place}")).size(11.0).color(theme::text_dim()));

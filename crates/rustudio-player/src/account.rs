@@ -9,7 +9,7 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use rustudio_account::{AccountConfig, Client, CookieSource, Profile, PublishKeyStore, SavedAccount, SignedOut};
+use rustudio_account::{AccountConfig, Client, CookieSource, Profile, SavedAccount, SignedOut};
 
 use rustudio_core::log::Level;
 use rustudio_core::time::Instant;
@@ -57,12 +57,17 @@ pub struct Account {
     avatar_loading: bool,
     avatar_fetched_at: Option<Instant>,
     avatar_revision: u64,
-    /// The add-account form: the pasted `.ROBLOSECURITY` value (cleared as
-    /// soon as it is handed to the sign-in job).
+    /// The add-account / OAuth sign-in form state.
     pub adding: bool,
-    pub cookie_input: String,
     pub add_error: Option<String>,
     pub confirm_remove: Option<u64>,
+    /// OAuth 2.0 (PKCE) settings inputs edited in the UI (saved to `account.toml`).
+    pub oauth_client_id: String,
+    pub oauth_redirect_port: String,
+    pub oauth_scopes: String,
+    oauth_inputs_synced: bool,
+    pub show_oauth_settings: bool,
+    pub show_advanced_oauth: bool,
     /// Who the active session belongs to (account switching).
     user: Option<u64>,
     /// Set when the signed-in account changes; the editor resets lists.
@@ -71,22 +76,22 @@ pub struct Account {
     head_images: Vec<(u64, egui::ColorImage)>,
     heads_asked: HashMap<u64, Instant>,
     adding_pending: bool,
-    /// A Quick Sign-in in progress (Sign in with your browser).
-    pub quick: Option<QuickView>,
+    /// An OAuth 2.0 (PKCE) browser sign-in in progress.
+    pub oauth_flow: Option<OAuthView>,
 }
 
-/// What the Quick Sign-in job shares with the panel: the code to show, a
-/// line about where it is, and a flag that stops it.
+/// What the OAuth 2.0 browser sign-in job shares with the UI: the authorization
+/// URL to open, a live status note, and a cancellation flag.
 #[derive(Default)]
-pub struct QuickView {
-    pub code: Arc<Mutex<Option<String>>>,
+pub struct OAuthView {
+    pub authorize_url: Arc<Mutex<Option<String>>>,
     pub note: Arc<Mutex<String>>,
     stop: Arc<AtomicBool>,
-    /// The browser was sent to the confirm page for this code.
+    /// The system browser was already opened for this flow.
     pub opened: bool,
 }
 
-impl QuickView {
+impl OAuthView {
     pub fn cancel(&self) {
         self.stop.store(true, Ordering::Relaxed);
     }
@@ -112,17 +117,82 @@ impl Account {
             avatar_fetched_at: None,
             avatar_revision: 0,
             adding: false,
-            cookie_input: String::new(),
             add_error: None,
             confirm_remove: None,
+            oauth_client_id: String::new(),
+            oauth_redirect_port: rustudio_account::DEFAULT_REDIRECT_PORT.to_string(),
+            oauth_scopes: rustudio_account::DEFAULT_SCOPES.to_string(),
+            oauth_inputs_synced: false,
+            show_oauth_settings: false,
+            show_advanced_oauth: false,
             user: None,
             changed: false,
             heads: HashMap::new(),
             head_images: Vec::new(),
             heads_asked: HashMap::new(),
             adding_pending: false,
-            quick: None,
+            oauth_flow: None,
         }
+    }
+
+    /// Populates the UI OAuth inputs from `account.toml` once.
+    pub fn sync_oauth_inputs(&mut self) {
+        if self.oauth_inputs_synced {
+            return;
+        }
+        let oauth = self.config().oauth.clone();
+        self.oauth_redirect_port = oauth.effective_redirect_port().to_string();
+        self.oauth_scopes = oauth.effective_scopes();
+        self.oauth_client_id = oauth.client_id;
+        self.oauth_inputs_synced = true;
+    }
+
+    /// Saves the UI OAuth inputs into `account.toml`.
+    pub fn save_oauth_config(&mut self) {
+        if !self.oauth_inputs_synced {
+            return;
+        }
+        let client_id = self.oauth_client_id.trim().to_string();
+        let port = self
+            .oauth_redirect_port
+            .trim()
+            .parse::<u16>()
+            .ok()
+            .filter(|&p| p != 0)
+            .unwrap_or(rustudio_account::DEFAULT_REDIRECT_PORT);
+        let scopes = {
+            let s = self.oauth_scopes.trim();
+            if s.is_empty() {
+                rustudio_account::DEFAULT_SCOPES.to_string()
+            } else {
+                s.to_string()
+            }
+        };
+        let cfg = self.config();
+        cfg.oauth.client_id = client_id;
+        cfg.oauth.redirect_port = port;
+        cfg.oauth.scopes = scopes;
+        let _ = self.config().save();
+    }
+
+    /// True if an OAuth 2.0 Client ID is available (UI input, `account.toml`, or env var).
+    pub fn oauth_configured(&mut self) -> bool {
+        if !self.oauth_client_id.trim().is_empty() {
+            return true;
+        }
+        self.config().oauth.is_configured()
+    }
+
+    /// Returns the redirect URI (`http://localhost:<port>/callback`) for the current settings.
+    pub fn oauth_redirect_uri(&mut self) -> String {
+        let port = self
+            .oauth_redirect_port
+            .trim()
+            .parse::<u16>()
+            .ok()
+            .filter(|&p| p != 0)
+            .unwrap_or_else(|| self.config().oauth.effective_redirect_port());
+        format!("http://localhost:{port}{}", rustudio_account::CALLBACK_PATH)
     }
 
     pub fn busy(&self) -> bool {
@@ -461,7 +531,7 @@ impl Account {
                 Msg::Done => {
                     self.jobs = self.jobs.saturating_sub(1);
                     if self.jobs == 0 {
-                        self.quick = None;
+                        self.oauth_flow = None;
                         self.avatar_loading = false;
                     }
                 }
@@ -541,8 +611,6 @@ impl Account {
             self.connect("Checking the Roblox session", false, move |cfg| {
                 let cached = Client::cached_profile().map(|c| c.profile.display());
                 let _ = tx.send(Msg::CachedName(cached));
-                // Tokens an older (OAuth) rustudio left in the keyring go.
-                PublishKeyStore::forget_oauth_tokens();
                 Client::open(cfg)
             });
         }
@@ -555,7 +623,6 @@ impl Account {
             self.spawn_async("Checking the Roblox session", async move {
                 let cached = Client::cached_profile().map(|c| c.profile.display());
                 let _ = tx.send(Msg::CachedName(cached));
-                PublishKeyStore::forget_oauth_tokens();
                 let r = Client::restore_async(cfg).await;
                 finish_connect(&client, &tx, r);
             });
@@ -640,37 +707,6 @@ impl Account {
         }
     }
 
-    /// Signs in with the pasted session value (Add account).
-    pub fn add_account(&mut self) {
-        let raw = std::mem::take(&mut self.cookie_input);
-        if raw.trim().is_empty() {
-            return;
-        }
-        self.add_error = None;
-        self.adding_pending = true;
-        self.state = SessionState::Checking(None);
-        #[cfg(not(target_arch = "wasm32"))]
-        self.connect("Signing in", true, move |cfg| {
-            let c = Client::sign_in_with(cfg, &raw)?;
-            Ok(c)
-        });
-        #[cfg(target_arch = "wasm32")]
-        {
-            let cfg = self.config().clone();
-            let client = self.client.clone();
-            let tx = self.tx.clone();
-            rustudio_core::assets::session_checking(true);
-            self.spawn_async("Signing in", async move {
-                let mut r = Client::sign_in_with_async(cfg.clone(), &raw).await;
-                if let Err(e) = &r {
-                    let _ = tx.send(Msg::Failed(e.describe()));
-                    r = Client::restore_async(cfg).await;
-                }
-                finish_connect(&client, &tx, r);
-            });
-        }
-    }
-
     /// Forgets a saved account that isn't the active one.
     pub fn remove_account(&mut self, id: u64) {
         self.config().accounts.retain(|a| a.id != id);
@@ -682,100 +718,51 @@ impl Account {
         Client::forget_account(id);
     }
 
-    /// Sign in after a sign-out: the import file may be read again.
+    /// Sign in after a sign-out: re-checks the stored OAuth 2.0 session.
     pub fn sign_in(&mut self) {
         self.config().signed_out = false;
         let _ = self.config().save();
         self.check_session();
     }
 
-    /// Sign in with the default browser (Roblox's Quick Sign-in): shows a
-    /// code, sends the browser to Roblox's confirm page, and once the person
-    /// confirms there, the session it yields is added like a pasted one.
+    /// Sign in with Roblox using official OAuth 2.0 (PKCE) in the system
+    /// browser — no `.ROBLOSECURITY` cookie is ever read or stored.
     pub fn browser_sign_in(&mut self) {
-        use rustudio_account::quick_login::{QuickLogin, QuickStatus};
+        self.save_oauth_config();
         self.add_error = None;
         self.adding = true;
         self.adding_pending = true;
-        let view = QuickView::default();
-        let (code, note, stop) = (view.code.clone(), view.note.clone(), view.stop.clone());
-        *note.lock().unwrap() = "Getting a code from Roblox…".into();
-        self.quick = Some(view);
+        let view = OAuthView::default();
+        let (authorize_url, note, stop) = (
+            view.authorize_url.clone(),
+            view.note.clone(),
+            view.stop.clone(),
+        );
+        *note.lock().unwrap() = "Starting local OAuth 2.0 callback listener…".into();
+        self.oauth_flow = Some(view);
         #[cfg(not(target_arch = "wasm32"))]
-        self.connect("Signing in with the browser", true, move |cfg| {
+        self.connect("Signing in with Roblox (OAuth 2.0)", true, move |cfg| {
             let fail = |m: String| SignedOut::Rejected(m);
-            let q = QuickLogin::start().map_err(|e| fail(e.to_string()))?;
-            *code.lock().unwrap() = Some(q.code.clone());
-            *note.lock().unwrap() = "Waiting for you to enter the code…".into();
-            let mut why = "the sign-in code expired; try again".to_string();
-            let got = q
-                .wait(&|| stop.load(Ordering::Relaxed), &mut |st| {
-                    let line = match st {
-                        QuickStatus::UserLinked(Some(name)) => format!("Confirm as @{name} in your browser…"),
-                        QuickStatus::UserLinked(None) => "Confirm in your browser…".into(),
-                        QuickStatus::Validated => "Confirmed, signing in…".into(),
-                        QuickStatus::Cancelled => {
-                            why = "the sign-in was turned down in the browser".into();
-                            return;
-                        }
-                        _ => return,
-                    };
-                    *note.lock().unwrap() = line;
+            let flow = rustudio_account::OAuthFlow::start(&cfg.oauth)
+                .map_err(|e| fail(e.to_string()))?;
+            *authorize_url.lock().unwrap() = Some(flow.authorize_url.clone());
+            *note.lock().unwrap() =
+                "Waiting for you to authorize Rustudio in your browser…".into();
+            let tokens = flow
+                .finish(&|| stop.load(Ordering::Relaxed), &mut |st| {
+                    *note.lock().unwrap() = st.to_string();
                 })
                 .map_err(|e| fail(e.to_string()))?;
-            match got {
-                Some(raw) => Client::sign_in_with(cfg, &raw),
-                None if stop.load(Ordering::Relaxed) => Err(fail("sign-in cancelled".into())),
-                None => Err(fail(why)),
+            match tokens {
+                Some(tok) => Client::sign_in_oauth(cfg, tok),
+                None => Err(fail("sign-in cancelled".into())),
             }
         });
         #[cfg(target_arch = "wasm32")]
         {
-            let cfg = self.config().clone();
-            let client = self.client.clone();
-            let tx = self.tx.clone();
-            rustudio_core::assets::session_checking(true);
-            self.spawn_async("Signing in with the browser", async move {
-                let fail = |m: String| SignedOut::Rejected(m);
-                let step: Result<Client, SignedOut> = async {
-                    let q = QuickLogin::start().await.map_err(|e| fail(e.to_string()))?;
-                    *code.lock().unwrap() = Some(q.code.clone());
-                    *note.lock().unwrap() = "Waiting for you to enter the code…".into();
-                    let mut why = "the sign-in code expired; try again".to_string();
-                    let got = q
-                        .wait(stop.clone(), &mut |st| {
-                            let line = match st {
-                                QuickStatus::UserLinked(Some(name)) => {
-                                    format!("Confirm as @{name} in your browser…")
-                                }
-                                QuickStatus::UserLinked(None) => "Confirm in your browser…".into(),
-                                QuickStatus::Validated => "Confirmed, signing in…".into(),
-                                QuickStatus::Cancelled => {
-                                    why = "the sign-in was turned down in the browser".into();
-                                    return;
-                                }
-                                _ => return,
-                            };
-                            *note.lock().unwrap() = line;
-                        })
-                        .await
-                        .map_err(|e| fail(e.to_string()))?;
-                    match got {
-                        Some(raw) => Client::sign_in_with_async(cfg.clone(), &raw).await,
-                        None if stop.load(Ordering::Relaxed) => Err(fail("sign-in cancelled".into())),
-                        None => Err(fail(why)),
-                    }
-                }
-                .await;
-                let r = match step {
-                    Ok(c) => Ok(c),
-                    Err(e) => {
-                        let _ = tx.send(Msg::Failed(e.describe()));
-                        Client::restore_async(cfg).await
-                    }
-                };
-                finish_connect(&client, &tx, r);
-            });
+            let _ = (authorize_url, stop);
+            *note.lock().unwrap() =
+                "OAuth 2.0 loopback sign-in is available in the native desktop app.".into();
         }
     }
 

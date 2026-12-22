@@ -4649,6 +4649,7 @@ dependencies = [
  "base64 0.23.1",
  "dirs",
  "flate2",
+ "getrandom 0.2.17",
  "js-sys",
  "keyring",
  "md-5",

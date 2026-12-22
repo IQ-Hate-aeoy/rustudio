@@ -17,6 +17,7 @@ flate2 = "1"
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 ureq = { version = "3", features = ["json"] }
 dirs = "6"
+getrandom = "0.2"
 
 [target.'cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))'.dependencies]
 keyring = "4"
